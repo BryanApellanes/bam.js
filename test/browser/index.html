@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>bam.js tests</title>
+</head>
+<body>
+  <h1>bam.js tests</h1>
+  <pre id="report">running</pre>
+  <script type="module">
+    // The same test files the Node run uses, and the browser-only ones. tools/browser-tests.mjs opens this
+    // page and reads window.bamJsResults.
+    const report = document.getElementById('report');
+    try {
+      const harness = await import('../support/harness.js');
+      await import('../vectors.test.js');
+      await import('../client.test.js');
+      await import('../wire.test.js');
+      await import('./browser.test.js');
+      const results = await harness.run();
+      report.textContent = results.map((result) => (result.passed ? 'ok      ' : 'FAILED  ') + result.name +
+        (result.passed ? '' : '\n' + result.error)).join('\n');
+      window.bamJsResults = results;
+    } catch (error) {
+      report.textContent = 'could not load the tests\n' + String(error?.stack ?? error);
+      window.bamJsResults = [{ name: 'load the tests', passed: false, error: String(error?.stack ?? error) }];
+    }
+  </script>
+</body>
+</html>

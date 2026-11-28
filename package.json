@@ -1,0 +1,28 @@
+{
+  "name": "bam.js",
+  "version": "0.1.0",
+  "description": "The JavaScript client for the Bam protocol's actor auth, for the browser and for Node.",
+  "type": "module",
+  "license": "MIT",
+  "repository": "github:BryanApellanes/bam.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./node": "./src/node.js",
+    "./browser": "./src/browser.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "test": "node tools/run-tests.mjs",
+    "test:browser": "node tools/browser-tests.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

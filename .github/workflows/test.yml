@@ -1,0 +1,49 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # 22 is the oldest Node the package says it works with (package.json).
+        node: ["22", "24"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      # The client has no dependencies, and the Node tests need none.
+      - name: Test
+        run: node tools/run-tests.mjs
+
+  browser:
+    name: ubuntu-latest / Chrome
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      # playwright-core, pinned in package-lock.json, drives the Chrome already on the runner. Nothing is
+      # downloaded but that one package, and no install script runs.
+      - name: Install the browser driver
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test in Chrome
+        env:
+          BAM_JS_BROWSER: chrome
+        run: node tools/browser-tests.mjs
