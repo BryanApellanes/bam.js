@@ -141,7 +141,7 @@ export class StandInHost {
       }
       return answer(200, { Greeting: `Hello, ${envelope.Arguments.name}, from ${actor}` });
     }
-    return answer(200, { method, target, bytes: body.length });
+    return answer(200, { method, target, bytes: body.length, hex: Array.from(body, (byte) => byte.toString(16).padStart(2, '0')).join('') });
   }
 
   async #clientTokenActor(token) {

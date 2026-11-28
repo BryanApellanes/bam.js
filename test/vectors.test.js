@@ -136,6 +136,8 @@ test('tokens: reads and verifies each recorded token', async () => {
   const cases = [...(await readVector('tokens.json')).cases, ...(await readVector('csharp-produced.json')).tokens];
   assert.ok(cases.length >= 6);
   for (const item of cases) {
+    // A token is its signing input, a dot and the signature.
+    assert.equal(item.token.slice(0, item.token.lastIndexOf('.')), item.signingInput, item.name);
     assert.ok(await verifyToken(item.token, publicKey(item.key)), item.name);
     assert.equal(decodeToken(item.token), item.claims, item.name);
   }
@@ -203,7 +205,9 @@ test('request proofs: the stand-in host judges each request as the real host did
       const seen = new Set();
       const judge = () => judgeProof(item.method, item.target, fromHex(item.bodyHex), lowered(item.headers), caller,
         document.nowUnixSeconds, seen, maxAge);
-      assert.equal(await judge(), true, item.name);
+      // A replay is recorded with the verdict of its first showing; the second is refused.
+      assert.equal(await judge(), item.verified, item.name);
+      assert.equal(item.verified, true, item.name);
       assert.equal(await judge(), false, item.name);
       checked += 1;
     }

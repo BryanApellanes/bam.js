@@ -57,6 +57,10 @@ export class FetchTransport {
         url.username || url.password) {
       throw new Error("The origin has no path, query or fragment. Put the path in each request's target.");
     }
+    // A timer takes whole milliseconds up to 2^31 - 1. Anything else would fire at once.
+    if (typeof timeoutMs !== 'number' || !(timeoutMs >= 1) || timeoutMs > 2147483647) {
+      throw new Error('timeoutMs is a number of milliseconds from 1 to 2147483647.');
+    }
     this.#origin = url.origin;
     this.#timeoutMs = timeoutMs;
     this.#fetch = fetchFunction ?? ((...parameters) => globalThis.fetch(...parameters));
@@ -115,11 +119,12 @@ export class FetchTransport {
       return new Response(reply.status, received, await this.#read(reply, (opened) => {
         reader = opened;
         // An answer that starts after the deadline is not read at all.
-        if (late !== null) throw late;
+        if (late !== null) {
+          Promise.resolve().then(() => opened.cancel(late)).catch(() => {});
+          throw late;
+        }
       }));
     })();
-    // When the deadline wins, the exchange is left to fail by itself, and its failure is nobody's to handle.
-    exchange.catch(() => {});
     try {
       return await Promise.race([exchange, deadline]);
     } finally {

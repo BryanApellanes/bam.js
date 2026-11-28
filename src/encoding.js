@@ -14,14 +14,18 @@ export function utf8(text) {
 
 /**
  * The bytes of a request body: a string as UTF-8, a Uint8Array as it is, an ArrayBuffer or any other view
- * as a Uint8Array over the same bytes, and nothing at all as no bytes. Anything else is a TypeError, so a
- * body is never signed as one thing and sent as another.
+ * as a Uint8Array over the same bytes, a view of shared memory as a copy of its bytes, and nothing at all as
+ * no bytes. Anything else is a TypeError, so a body is never signed as one thing and sent as another.
  */
 export function bodyBytes(body) {
   if (body === undefined || body === null) return new Uint8Array(0);
   if (typeof body === 'string') return utf8(body);
-  if (body instanceof Uint8Array) return body;
-  if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  if (ArrayBuffer.isView(body)) {
+    const view = body instanceof Uint8Array ? body : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    // Bytes in shared memory can change between signing and sending, and fetch does not send them as
+    // bytes. A copy is what gets signed and sent.
+    return Object.prototype.toString.call(body.buffer) === '[object ArrayBuffer]' ? view : new Uint8Array(view);
+  }
   if (Object.prototype.toString.call(body) === '[object ArrayBuffer]') return new Uint8Array(body);
   throw new TypeError('The body is a string, a Uint8Array, an ArrayBuffer or a view of one.');
 }

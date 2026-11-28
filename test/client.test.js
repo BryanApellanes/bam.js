@@ -278,10 +278,36 @@ test('parts: a body of any byte type is signed and sent as the same bytes', asyn
     DataView: new DataView(padded.buffer, 1, 5),
     Uint8ClampedArray: new Uint8ClampedArray(five),
   };
-  for (const [kind, body] of Object.entries(bodies)) {
-    const reply = await client.send('POST', '/things', { body });
-    assert.equal([reply.status, JSON.parse(text(reply.body)).bytes], [200, 5], kind);
+  // A browser page has shared memory only when it is cross-origin isolated; the test page is not.
+  if (typeof SharedArrayBuffer !== 'undefined') {
+    const shared = new Uint8Array(new SharedArrayBuffer(7));
+    shared.set(padded);
+    bodies['Uint8Array over shared memory'] = shared.subarray(1, 6);
+    bodies['DataView over shared memory'] = new DataView(shared.buffer, 1, 5);
   }
+  for (const [kind, body] of Object.entries(bodies)) {
+    for (const proof of [true, false]) {
+      const reply = await client.send('POST', '/things', { body, proof });
+      // Without a proof the stand-in host refuses the request, having read its body all the same.
+      assert.equal(reply.status, proof ? 200 : 401, kind);
+    }
+  }
+  // What arrives is compared byte for byte, through a transport that records it.
+  const sent = new RecordingTransport(Array.from({ length: 40 }, () => new Response(200, {}, utf8('{}'))));
+  const direct = new ActorClient(ORIGIN, 'ada', await MemoryActorKeyStore.create(), { transport: sent, serverTokens: false });
+  for (const [kind, body] of Object.entries(bodies)) {
+    for (const proof of [true, false]) {
+      await direct.send('POST', '/things', { body, proof });
+      assert.equal(sent.sent.at(-1).body, five, kind);
+      assert.ok(sent.sent.at(-1).body instanceof Uint8Array, kind);
+      assert.equal(Object.prototype.toString.call(sent.sent.at(-1).body.buffer), '[object ArrayBuffer]', kind);
+    }
+  }
+  // A Uint16Array is its bytes, not its elements.
+  const wide = new Uint16Array([0x6568, 0x6c6c]);
+  const echoed = JSON.parse(text((await client.send('POST', '/things', { body: wide })).body));
+  assert.equal([echoed.bytes, echoed.hex], [4, '68656c6c']);
+  assert.equal(JSON.parse(text((await client.send('POST', '/things', { body: bodies.DataView })).body)).hex, '68656c6c6f');
   const before = host.nonces.get('ada').size;
   for (const body of [5, {}, [104, 105], true, new Blob(['hello'])]) {
     assert.ok((await assert.rejects(client.send('POST', '/things', { body }))) instanceof TypeError, String(body));
@@ -377,13 +403,36 @@ function endless(record) {
 
 test('parts: the timeout covers the body, even when fetch ignores its signal', async () => {
   const record = { cancelled: false };
-  const transport = new FetchTransport(ORIGIN, { timeoutMs: 50, fetch: async () => endless(record) });
+  let signal = null;
+  const transport = new FetchTransport(ORIGIN, { timeoutMs: 50, fetch: async (url, options) => {
+    signal = options.signal;
+    return endless(record);
+  } });
   const started = Date.now();
   const error = await assert.rejects(transport.send('GET', '/a', {}, new Uint8Array(0)));
   assert.equal(error.name, 'TimeoutError');
-  assert.ok(Date.now() - started < 2000);
+  assert.ok(Date.now() - started < 400);
+  assert.equal(signal.aborted, true);
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(record.cancelled, true);
+  // An answer that only starts after the deadline is not read, and its reader is cancelled.
+  const lateRecord = { cancelled: false };
+  const late = new FetchTransport(ORIGIN, { timeoutMs: 50, fetch: async () => {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    return endless(lateRecord);
+  } });
+  assert.equal((await assert.rejects(late.send('GET', '/a', {}, new Uint8Array(0)))).name, 'TimeoutError');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(lateRecord.cancelled, true);
+  // An answer in time leaves the signal alone.
+  let calm = null;
+  const inTime = new FetchTransport(ORIGIN, { timeoutMs: 50, fetch: async (url, options) => {
+    calm = options.signal;
+    return new globalThis.Response('ok', { status: 200 });
+  } });
+  await inTime.send('GET', '/a', {}, new Uint8Array(0));
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(calm.aborted, false);
   // A fetch that never answers at all is ended the same way.
   const silent = new FetchTransport(ORIGIN, { timeoutMs: 50, fetch: () => new Promise(() => {}) });
   assert.equal((await assert.rejects(silent.send('GET', '/a', {}, new Uint8Array(0)))).name, 'TimeoutError');
@@ -406,4 +455,31 @@ test('flow: a token request that times out does not stop the next one', async ()
   assert.equal((await assert.rejects(client.send('GET', '/things'))).name, 'TimeoutError');
   assert.equal((await client.send('GET', '/things')).status, 200);
   assert.equal(tokenRequests, 2);
+});
+
+test('parts: an answer that arrives in pieces is read whole and in order, and no body is an empty body', async () => {
+  const pieces = [utf8('one,'), utf8('two-two,'), utf8('3')];
+  const transport = new FetchTransport(ORIGIN, { fetch: async (url) => {
+    if (url.endsWith('/none')) return { status: 204, headers: new Headers(), body: null };
+    let next = 0;
+    return {
+      status: 200,
+      headers: new Headers({ 'X-Thing': 'v' }),
+      body: { getReader: () => ({
+        read: async () => (next < pieces.length ? { done: false, value: pieces[next++] } : { done: true, value: undefined }),
+        cancel: async () => {},
+      }) },
+    };
+  } });
+  const whole = await transport.send('GET', '/a', {}, new Uint8Array(0));
+  assert.equal([whole.status, whole.header('x-thing'), text(whole.body)], [200, 'v', 'one,two-two,3']);
+  const none = await transport.send('GET', '/none', {}, new Uint8Array(0));
+  assert.equal([none.status, none.body.length], [204, 0]);
+});
+
+test('parts: the timeout is a number of milliseconds a timer can keep', () => {
+  for (const timeoutMs of [0, -1, 0.5, NaN, Infinity, 2147483648, null, '30000']) {
+    assert.throws(() => new FetchTransport(ORIGIN, { timeoutMs }), String(timeoutMs));
+  }
+  for (const timeoutMs of [1, 30000, 2147483647]) new FetchTransport(ORIGIN, { timeoutMs });
 });

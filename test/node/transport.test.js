@@ -58,7 +58,7 @@ test('socket: GET, a body, response headers and the retry on a replaced server k
   const { client, host } = await flow(t);
   await client.register();
   host.admit('ada');
-  assert.equal(JSON.parse(text((await client.send('GET', '/things?x=1')).body)), { method: 'GET', target: '/things?x=1', bytes: 0 });
+  assert.equal(JSON.parse(text((await client.send('GET', '/things?x=1')).body)), { method: 'GET', target: '/things?x=1', bytes: 0, hex: '' });
   const posted = await client.send('POST', '/things', { body: new Uint8Array(70000).fill(7) });
   assert.equal(JSON.parse(text(posted.body)).bytes, 70000);
   assert.equal(posted.header('Content-Type'), 'application/json');
