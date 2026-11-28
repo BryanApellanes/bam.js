@@ -1,5 +1,5 @@
 // The actor client: register, get and renew a token, and send signed requests.
-import { utf8 } from './encoding.js';
+import { bodyBytes, utf8 } from './encoding.js';
 import { ProofSigner } from './proof.js';
 import { clientToken, decodeToken } from './token.js';
 import { FetchTransport } from './transport.js';
@@ -176,7 +176,8 @@ export class ActorClient {
    * Sends one request as the actor and returns the host's answer to it, whatever its status.
    *
    * target is the path and query exactly as it should go on the wire, starting with '/'.
-   * body is a Uint8Array, or a string, which is sent as UTF-8.
+   * body is a string, which is sent as UTF-8, or a Uint8Array, an ArrayBuffer or a view of one. Anything
+   * else is a TypeError.
    * The method is sent in upper case, which is how it is signed.
    * A 401 is tried once more with a new token and a new proof, which covers a token that expired or was
    * replaced. If the host refuses to issue that new token, BamError is thrown.
@@ -184,7 +185,7 @@ export class ActorClient {
    * sent.
    */
   async send(method, target, { body = new Uint8Array(0), headers = {}, proof = true } = {}) {
-    const bytes = typeof body === 'string' ? utf8(body) : body;
+    const bytes = bodyBytes(body);
     const verb = String(method).toUpperCase();
     const [used, response] = await this.#sendOnce(verb, target, bytes, headers, proof, undefined);
     if (response.status === 401 && this.#serverTokens) {

@@ -1,4 +1,5 @@
 // Sends a request whose target reaches the wire exactly as it was signed.
+import { bodyBytes } from './encoding.js';
 
 /** What came back. Header names are lower case. body is a Uint8Array. */
 export class Response {
@@ -29,6 +30,9 @@ function isLoopback(hostname) {
  * normally written and it passes.
  *
  * Redirects are not followed: a redirect would carry the bearer token to wherever it points.
+ *
+ * timeoutMs covers the whole exchange, from sending the request to the last byte of the answer. The
+ * transport keeps that time itself and does not rely on fetch to end a read that has stalled.
  */
 export class FetchTransport {
   #origin;
@@ -77,20 +81,70 @@ export class FetchTransport {
 
   async send(method, target, headers, body) {
     const url = this.wireTarget(target);
-    const hasBody = body && body.length > 0;
-    const reply = await this.#fetch(url, {
-      method,
-      headers,
-      body: hasBody ? body : undefined,
-      redirect: 'error',
-      credentials: 'omit',
-      cache: 'no-store',
-      signal: AbortSignal.timeout(this.#timeoutMs),
+    const bytes = bodyBytes(body);
+    const controller = new AbortController();
+    let reader = null;
+    let late = null;
+    let timer;
+    const deadline = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error(`The host did not finish answering within ${this.#timeoutMs} ms.`);
+        error.name = 'TimeoutError';
+        late = error;
+        reject(error);
+        // Ending the request is asked for both ways. Neither is waited on: the caller already has its
+        // answer, and a read that ignores the signal must not hold it up.
+        controller.abort(error);
+        if (reader !== null) Promise.resolve().then(() => reader.cancel(error)).catch(() => {});
+      }, this.#timeoutMs);
     });
-    const received = {};
-    reply.headers.forEach((value, name) => {
-      received[name.toLowerCase()] = value;
-    });
-    return new Response(reply.status, received, new Uint8Array(await reply.arrayBuffer()));
+    const exchange = (async () => {
+      const reply = await this.#fetch(url, {
+        method,
+        headers,
+        body: bytes.length > 0 ? bytes : undefined,
+        redirect: 'error',
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      const received = {};
+      reply.headers.forEach((value, name) => {
+        received[name.toLowerCase()] = value;
+      });
+      return new Response(reply.status, received, await this.#read(reply, (opened) => {
+        reader = opened;
+        // An answer that starts after the deadline is not read at all.
+        if (late !== null) throw late;
+      }));
+    })();
+    // When the deadline wins, the exchange is left to fail by itself, and its failure is nobody's to handle.
+    exchange.catch(() => {});
+    try {
+      return await Promise.race([exchange, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #read(reply, opened) {
+    if (!reply.body) return new Uint8Array(0);
+    const reader = reply.body.getReader();
+    opened(reader);
+    const chunks = [];
+    let length = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      length += value.length;
+    }
+    const whole = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      whole.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return whole;
   }
 }

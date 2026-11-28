@@ -3,7 +3,7 @@
 // The files in test/vectors are copied from bam.protocol's spec/vectors; test/vectors/SOURCE.md names the
 // commit. tools/sync-vectors.mjs refreshes them.
 import {
-  MemoryActorKeyStore, b64Decode, bodyDigest, canonicalSpki, compose, decodeToken, derToRaw, encodeToken,
+  MemoryActorKeyStore, b64Decode, b64urlEncode, bodyDigest, canonicalSpki, compose, decodeToken, derToRaw, encodeToken,
   fingerprintOf, fromHex, isOriginForm, isWellFormedNonce, rawToDer, splitTarget, toHex, utf8, verify, verifyToken,
 } from '../src/index.js';
 import { assert, jwkOf, readVector, test } from './support/harness.js';
@@ -24,6 +24,8 @@ test('keys: every encoding of a key has its one fingerprint', async () => {
     for (const form of FORMS) {
       assert.equal(await fingerprintOf(b64Decode(key[form])), key.fingerprint, `${key.name} ${form}`);
       assert.equal(canonicalSpki(b64Decode(key[form])), b64Decode(key.spkiNamedCurveBase64), `${key.name} ${form}`);
+      // The canonical form ends with the public point.
+      assert.equal(toHex(canonicalSpki(b64Decode(key[form])).subarray(-65)), key.publicPointHex, `${key.name} ${form}`);
       checked += 1;
     }
   }
@@ -115,6 +117,8 @@ test('signatures: converts a signature between DER and raw', async () => {
   for (const item of cases) {
     assert.equal(toHex(derToRaw(fromHex(item.derHex))), item.rawHex, item.name);
     assert.equal(toHex(rawToDer(fromHex(item.rawHex))), item.derHex, item.name);
+    // Raw is r then s, each 32 bytes.
+    assert.equal(item.rawHex, item.rHex + item.sHex, item.name);
   }
 });
 
@@ -134,6 +138,24 @@ test('tokens: reads and verifies each recorded token', async () => {
   for (const item of cases) {
     assert.ok(await verifyToken(item.token, publicKey(item.key)), item.name);
     assert.equal(decodeToken(item.token), item.claims, item.name);
+  }
+});
+
+test('tokens: a recorded token is its header, payload and signature, each in base64url', async () => {
+  for (const item of (await readVector('tokens.json')).cases) {
+    const signingInput = b64urlEncode(utf8(item.headerJson)) + '.' + b64urlEncode(utf8(item.payloadJson));
+    assert.equal(item.signingInput, signingInput, item.name);
+    assert.equal(item.token, signingInput + '.' + b64urlEncode(fromHex(item.signatureDerHex)), item.name);
+    assert.equal(JSON.parse(item.payloadJson), item.claims, item.name);
+    assert.ok(await verify(publicKey(item.key), utf8(item.signingInput), fromHex(item.signatureDerHex)), item.name);
+  }
+});
+
+test('tokens: a token has three parts, no more', async () => {
+  const item = (await readVector('tokens.json')).cases[0];
+  for (const extra of ['.', '.AA', '.' + item.token.split('.')[2]]) {
+    assert.throws(() => decodeToken(item.token + extra), extra);
+    assert.equal(await verifyToken(item.token + extra, publicKey(item.key)), false, extra);
   }
 });
 
@@ -166,18 +188,21 @@ test('tokens: the unreadable tokens are signed, and are not read', async () => {
 
 test('request proofs: the stand-in host judges each request as the real host did', async () => {
   let checked = 0;
-  for (const document of [await readVector('request-proof.json'), (await readVector('csharp-produced.json')).requestProofs]) {
+  const recorded = await readVector('request-proof.json');
+  assert.equal(typeof recorded.maxAgeSeconds, 'number');
+  const maxAge = recorded.maxAgeSeconds;
+  for (const document of [recorded, (await readVector('csharp-produced.json')).requestProofs]) {
     const caller = publicKey(document.signingKey);
     for (const item of document.cases) {
       const verdict = await judgeProof(item.method, item.target, fromHex(item.bodyHex), lowered(item.headers), caller,
-        document.nowUnixSeconds, new Set());
+        document.nowUnixSeconds, new Set(), maxAge);
       assert.equal(verdict, item.verified, item.name);
       checked += 1;
     }
     for (const item of document.replays) {
       const seen = new Set();
       const judge = () => judgeProof(item.method, item.target, fromHex(item.bodyHex), lowered(item.headers), caller,
-        document.nowUnixSeconds, seen);
+        document.nowUnixSeconds, seen, maxAge);
       assert.equal(await judge(), true, item.name);
       assert.equal(await judge(), false, item.name);
       checked += 1;

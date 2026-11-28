@@ -77,6 +77,10 @@ test('messages: the client reads each recorded token answer', async () => {
     const { client } = await clientWith(new Response(200, {}, body(answer.json.replace('"a.b.c"', JSON.stringify(token)))));
     assert.equal(await client.token(), token, answer.name);
     assert.equal(client.tokenExpires, NOW + 2700, answer.name);
+    // The listed values are the ones in the recorded text.
+    const written = JSON.parse(answer.json);
+    assert.equal([written.token, written.expiresUtc, written.keyFingerprint],
+      [answer.token, answer.expiresUtc, answer.keyFingerprint], answer.name);
   }
 });
 

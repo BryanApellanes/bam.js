@@ -12,6 +12,20 @@ export function utf8(text) {
   return encoder.encode(text);
 }
 
+/**
+ * The bytes of a request body: a string as UTF-8, a Uint8Array as it is, an ArrayBuffer or any other view
+ * as a Uint8Array over the same bytes, and nothing at all as no bytes. Anything else is a TypeError, so a
+ * body is never signed as one thing and sent as another.
+ */
+export function bodyBytes(body) {
+  if (body === undefined || body === null) return new Uint8Array(0);
+  if (typeof body === 'string') return utf8(body);
+  if (body instanceof Uint8Array) return body;
+  if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  if (Object.prototype.toString.call(body) === '[object ArrayBuffer]') return new Uint8Array(body);
+  throw new TypeError('The body is a string, a Uint8Array, an ArrayBuffer or a view of one.');
+}
+
 /** Reads UTF-8 strictly: bytes that are not UTF-8 throw. */
 export function fromUtf8(bytes) {
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes);

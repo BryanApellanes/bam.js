@@ -8,4 +8,4 @@ export { ProofSigner, SIGNATURE_HEADER, ALGORITHM_HEADER, TIMESTAMP_HEADER, NONC
 export { clientToken, decodeToken, encodeToken, verifyToken } from './token.js';
 export { FetchTransport, Response } from './transport.js';
 export { VERSION, bodyDigest, compose, isOriginForm, isWellFormedNonce, splitTarget } from './canonical.js';
-export { b64Decode, b64Encode, b64urlDecode, b64urlEncode, derToRaw, fromHex, rawToDer, toHex, utf8 } from './encoding.js';
+export { b64Decode, b64Encode, b64urlDecode, b64urlEncode, bodyBytes, derToRaw, fromHex, rawToDer, toHex, utf8 } from './encoding.js';
