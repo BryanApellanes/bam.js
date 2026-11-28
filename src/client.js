@@ -1,0 +1,222 @@
+// The actor client: register, get and renew a token, and send signed requests.
+import { bodyBytes, utf8 } from './encoding.js';
+import { ProofSigner } from './proof.js';
+import { clientToken, decodeToken } from './token.js';
+import { FetchTransport } from './transport.js';
+
+const JSON_TYPE = 'application/json';
+// Renew this long before the server token expires, so a request in flight is not caught by the expiry.
+const RENEW_MARGIN_SECONDS = 60;
+// Headers the client writes itself. A caller's header of the same name, in any case, is dropped.
+const OWN_HEADERS = ['authorization', 'x-bam-body-signature', 'x-bam-body-signature-algorithm', 'x-bam-timestamp',
+  'x-bam-proof-nonce'];
+
+/**
+ * A request the host refused, or an answer the client could not read.
+ *
+ * status is the HTTP status; retryAfter is in seconds when the host gave one.
+ */
+export class BamError extends Error {
+  constructor(status, detail, retryAfter = null) {
+    super(`${status}: ${detail}`);
+    this.name = 'BamError';
+    this.status = status;
+    this.detail = detail;
+    this.retryAfter = retryAfter;
+  }
+}
+
+/** Reads a property without regard to the case of its name. A host can change how it writes names. */
+function field(document, name) {
+  if (document !== null && typeof document === 'object' && !Array.isArray(document)) {
+    for (const [key, value] of Object.entries(document)) {
+      if (key.toLowerCase() === name.toLowerCase()) return value;
+    }
+  }
+  return undefined;
+}
+
+/** The error for a refusal. Never throws: a refusal's body may be JSON, text, or nothing. */
+function refusal(response) {
+  const text = new TextDecoder('utf-8').decode(response.body).trim();
+  let detail = text;
+  let document = null;
+  try {
+    document = JSON.parse(text);
+  } catch {
+    document = null;
+  }
+  const stated = field(document, 'detail');
+  const messages = field(document, 'messages');
+  if (typeof stated === 'string' && stated) {
+    detail = stated;
+  } else if (Array.isArray(messages) && messages.some((message) => typeof message === 'string')) {
+    detail = messages.filter((message) => typeof message === 'string').join(' ');
+  }
+  const retryAfter = response.header('Retry-After');
+  const seconds = typeof retryAfter === 'string' && /^[0-9]+$/.test(retryAfter) ? Number(retryAfter) : null;
+  return new BamError(response.status, detail || 'The host gave no reason.', seconds);
+}
+
+/** The JSON in a 200 answer, or BamError when it is not JSON. */
+function readJson(response, what) {
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(response.body));
+  } catch {
+    throw new BamError(response.status, `The host's answer to ${what} was not JSON.`);
+  }
+}
+
+/**
+ * Calls one Bam host as one actor.
+ *
+ * origin is the host's address, like https://api.example.com, with no path.
+ * audience is the value the host's operator gave for client tokens, usually the host's public origin.
+ * With serverTokens off, for a host in client-signed-only mode, each request carries a fresh
+ * client-signed token and /actor/token is never called.
+ * clock returns the time in seconds.
+ */
+export class ActorClient {
+  #keyStore;
+  #audience;
+  #transport;
+  #clock;
+  #serverTokens;
+  #paths;
+  #proofs;
+  #token = null;
+  #tokenExpires = 0;
+  #fetching = null;
+
+  constructor(origin, handle, keyStore, {
+    audience,
+    transport,
+    clock = () => Date.now() / 1000,
+    proofClock,
+    serverTokens = true,
+    registerPath = '/actor/register',
+    tokenPath = '/actor/token',
+    invokePath = '/invoke',
+  } = {}) {
+    this.handle = handle;
+    this.#keyStore = keyStore;
+    this.#audience = audience;
+    this.#transport = transport ?? new FetchTransport(origin);
+    this.#clock = clock;
+    this.#serverTokens = serverTokens;
+    this.#paths = { register: registerPath, token: tokenPath, invoke: invokePath };
+    this.#proofs = new ProofSigner(keyStore, { clock: proofClock ?? clock });
+  }
+
+  /** When the current server token ends, in seconds, or 0 when there is none. */
+  get tokenExpires() {
+    return this.#tokenExpires;
+  }
+
+  /**
+   * Registers the actor's public key under its handle and returns the handle.
+   *
+   * Registering grants nothing by itself: the host's operator admits the handle, and until then every
+   * other call is refused with 401. The fingerprint to give the operator is keyStore.fingerprint().
+   */
+  async register(rsaPublicKeyPem = '') {
+    const body = utf8(JSON.stringify({
+      KeySetHandle: this.handle,
+      PublicRsaKeyPem: rsaPublicKeyPem,
+      PublicEccKeyPem: this.#keyStore.publicKeyPem(),
+    }));
+    const response = await this.#transport.send('POST', this.#paths.register, { 'Content-Type': JSON_TYPE }, body);
+    if (response.status !== 200) throw refusal(response);
+    const handle = field(readJson(response, 'the registration'), 'keySetHandle');
+    return typeof handle === 'string' && handle ? handle : this.handle;
+  }
+
+  /**
+   * The bearer token for the next request, fetched or renewed when needed.
+   *
+   * With refused, the token is renewed only if the refused one is still the current one, so several
+   * requests refused on the same token fetch one new token between them.
+   */
+  async token({ renew = false, refused } = {}) {
+    if (!this.#serverTokens) {
+      return clientToken(this.#keyStore, this.handle, { audience: this.#audience, now: this.#clock() });
+    }
+    // A fetch already under way answers everyone who asks meanwhile.
+    if (this.#fetching) return this.#fetching;
+    const stale = this.#token === null || this.#clock() >= this.#tokenExpires - RENEW_MARGIN_SECONDS;
+    if (stale || (renew && (refused === undefined || refused === this.#token))) {
+      this.#fetching = this.#fetchToken().finally(() => {
+        this.#fetching = null;
+      });
+      return this.#fetching;
+    }
+    return this.#token;
+  }
+
+  async #fetchToken() {
+    const proof = await clientToken(this.#keyStore, this.handle, { audience: this.#audience, now: this.#clock() });
+    const body = utf8(JSON.stringify({ ClientToken: proof }));
+    const response = await this.#transport.send('POST', this.#paths.token, { 'Content-Type': JSON_TYPE }, body);
+    if (response.status !== 200) throw refusal(response);
+    const token = field(readJson(response, 'the token request'), 'token');
+    if (typeof token !== 'string') throw new BamError(response.status, 'The host answered without a token.');
+    // The token's own exp claim says when it ends. It is read here only to know when to renew.
+    let expires;
+    try {
+      expires = decodeToken(token).exp;
+    } catch {
+      throw new BamError(response.status, 'The host answered with a token that cannot be read.');
+    }
+    this.#token = token;
+    this.#tokenExpires = expires;
+    return token;
+  }
+
+  /**
+   * Sends one request as the actor and returns the host's answer to it, whatever its status.
+   *
+   * target is the path and query exactly as it should go on the wire, starting with '/'.
+   * body is a string, which is sent as UTF-8, or a Uint8Array, an ArrayBuffer or a view of one. Anything
+   * else is a TypeError.
+   * The method is sent in upper case, which is how it is signed.
+   * A 401 is tried once more with a new token and a new proof, which covers a token that expired or was
+   * replaced. If the host refuses to issue that new token, BamError is thrown.
+   * Authorization and the proof headers are the client's: a header of the same name in headers is not
+   * sent.
+   */
+  async send(method, target, { body = new Uint8Array(0), headers = {}, proof = true } = {}) {
+    const bytes = bodyBytes(body);
+    const verb = String(method).toUpperCase();
+    const [used, response] = await this.#sendOnce(verb, target, bytes, headers, proof, undefined);
+    if (response.status === 401 && this.#serverTokens) {
+      return (await this.#sendOnce(verb, target, bytes, headers, proof, used))[1];
+    }
+    return response;
+  }
+
+  async #sendOnce(method, target, body, headers, proof, refused) {
+    const sent = {};
+    for (const [name, value] of Object.entries(headers ?? {})) {
+      if (!OWN_HEADERS.includes(name.toLowerCase())) sent[name] = value;
+    }
+    const token = await this.token({ renew: refused !== undefined, refused });
+    sent.Authorization = 'Bearer ' + token;
+    if (proof) Object.assign(sent, await this.#proofs.sign(method, target, body));
+    return [token, await this.#transport.send(method, target, sent, body)];
+  }
+
+  /**
+   * Calls an operation the host serves and returns its result.
+   *
+   * operation is "<type full name>+<method name>, <assembly name>", for example
+   * "Sample.Greeter+Greet, Sample". Throws BamError for any answer but 200, and for a 200 whose body is
+   * not JSON. An empty 200 body gives null.
+   */
+  async invoke(operation, parameters = {}) {
+    const body = utf8(JSON.stringify({ OperationIdentifier: operation, Arguments: parameters ?? {} }));
+    const response = await this.send('POST', this.#paths.invoke, { body, headers: { 'Content-Type': JSON_TYPE } });
+    if (response.status !== 200) throw refusal(response);
+    const text = new TextDecoder('utf-8').decode(response.body).trim();
+    return text ? readJson(response, 'the operation') : null;
+  }
+}

@@ -1,16 +1,113 @@
 # bam.js
 
-The JavaScript client for the Bam protocol, for the browser and for Node.
+Call a Bam host from JavaScript as an authenticated actor, in the browser and in Node.
 
-It speaks the wire described in bam.protocol's
-[`spec/actor-auth.md`](https://github.com/BryanApellanes/bam.protocol/blob/bam_protocol/spec/actor-auth.md)
-and is tested against the same known-answer vectors as the C# host and
+A Bam host knows its callers by key. An actor registers a public key under a handle, the host's
+operator admits it, and from then on every request is signed with the private key. bam.js does the
+key handling, the tokens and the signing. The wire it speaks is written down in
+[bam.protocol's `spec/actor-auth.md`](https://github.com/BryanApellanes/bam.protocol/blob/bam_protocol/spec/actor-auth.md),
+and bam.js is tested against the same known-answer vectors as the C# host and
 [bam.py](https://github.com/BryanApellanes/bam.py).
 
-**Status: not started.** This branch is the new beginning of the repository. Work is tracked on
-[threeheadz-tracker#46](https://github.com/BryanApellanes/threeheadz-tracker/issues/46).
+Bodies are not encrypted by this library. Use HTTPS.
+
+## Install
+
+Not on npm yet. From a checkout:
+
+    npm install /path/to/bam.js
+
+It has no dependencies. It needs WebCrypto and `fetch`: a current browser, or Node 22 or later. It is
+ES modules only.
+
+## A complete call, in the browser
+
+```js
+import { ActorClient } from 'bam.js';
+import { openIndexedDbActorKeyStore } from 'bam.js/browser';
+
+const keys = await openIndexedDbActorKeyStore();   // made the first time, kept in IndexedDB
+const client = new ActorClient(
+  'https://api.example.com',                       // the host, with no path
+  'ada',                                           // your handle
+  keys,
+  { audience: 'https://api.example.com' },         // the value the host's operator gave you
+);
+
+await client.register();                           // once
+console.log(await keys.fingerprint());             // give this and your handle to the operator
+
+// after the operator has admitted you:
+const result = await client.invoke('Sample.Greeter+Greet, Sample', { name: 'Ada' });
+```
+
+In Node, the only difference is where the key lives:
+
+```js
+import { openFileActorKeyStore } from 'bam.js/node';
+
+const keys = await openFileActorKeyStore('~/.bam/api.example.com.pem');   // one key per host
+```
+
+`invoke` gets a token, renews it before it expires, and signs the request. To call any other endpoint
+of the host:
+
+```js
+const response = await client.send('PUT', '/things/42?force=1', {
+  body: '{"name":"x"}',
+  headers: { 'Content-Type': 'application/json' },
+});
+console.log(response.status, new TextDecoder().decode(response.body));
+```
+
+## What you need to know
+
+- **The key in the browser.** `openIndexedDbActorKeyStore` makes a P-256 key that cannot be exported:
+  script can sign with it, and nothing can read it out. It belongs to the page's origin, so any script
+  that runs on your origin can sign as the actor for as long as it runs there. It is gone when the
+  site's storage is cleared, and the actor then has to register again.
+- **The key file in Node.** `openFileActorKeyStore` creates a P-256 key the first time and reads it
+  afterwards. On Unix the file is owner-only (0600), and a key file that its group or others can reach
+  is refused. On Windows it takes the access rules of its directory, so keep it in your user profile.
+  The file is not encrypted: WebCrypto cannot write a password-protected key file. Whoever can read
+  the file can act as you. To keep the key somewhere better, pass your own key store: any object with
+  `publicKey()`, `publicKeyPem()`, `fingerprint()` and `sign(bytes)`.
+- **One key per host.** A signed request does not yet name the host it is for
+  ([bam.protocol#112](https://github.com/BryanApellanes/bam.protocol/issues/112)), so a request
+  captured at one host can be replayed, for a few minutes, at another host that knows the same key. Do
+  not use one key at hosts that do not trust each other.
+- **HTTPS.** Plain `http` is accepted for a loopback address only. For a host on a network you trust,
+  build the transport yourself: `{ transport: new FetchTransport(origin, { allowPlainHttp: true }) }`.
+- **Calling another origin from a page.** The browser asks the host first (CORS). The host has to
+  allow your page's origin, the `Authorization`, `Content-Type` and four `X-Bam-*` request headers,
+  and expose `Retry-After` if you want it. bam.js sends no cookies.
+- **Targets fetch would rewrite.** A request is signed over its target exactly as written, and
+  `fetch` tidies URLs before it sends them: it resolves `..`, encodes a space, and drops an empty
+  `?`. bam.js refuses such a target with an error before anything is sent, so the signature can never
+  disagree with the wire. Write the target the way a URL is normally written and it passes. (bam.py
+  can send those targets; a browser cannot.)
+- **Redirects are not followed.** A redirect would carry your token to wherever it points.
+- **Registering is not being admitted.** Until the operator admits your handle, every call but
+  `register` is refused with 401 and the reason "Authentication failed." The host does not say more
+  than that, on purpose.
+- **Errors.** `register`, `token` and `invoke` throw `BamError` (`status`, `detail`, `retryAfter`)
+  for a refusal and for an answer they cannot read. `send` returns the host's answer whatever its
+  status, and throws `BamError` only when a token cannot be had. A network failure or a timeout is
+  whatever `fetch` throws.
+- **Clocks.** A request is refused when your clock is more than five minutes from the host's.
+- **Whole-number claims.** JavaScript reads `1.0` in JSON as the whole number 1, so bam.js accepts a
+  token whose `iat` or `exp` is written that way. The C# host and bam.py do not. No host writes one.
+
+## Tests
+
+    npm test                # Node: the vectors, the client against a stand-in host, real sockets
+    npm ci && npm run test:browser   # the same tests in an installed Chrome or Edge
+
+The vectors in `test/vectors` are copied from bam.protocol by `tools/sync-vectors.mjs`;
+`test/vectors/SOURCE.md` names the commit. `tools/produce-vectors.mjs` writes signatures, tokens and
+proofs made by bam.js for another implementation to verify.
 
 ## The earlier bam.js
 
-The code that lived here until 2022 is unrelated to this client. It is kept, unchanged, on the
-`bam-js` branch (and `master`, `bam-js-dev`, `vimly-admin`). Nothing on `main` builds on it.
+The code that lived in this repository until 2022 is unrelated to this client. It is kept, unchanged,
+on the `bam-js` branch. Nothing on `main` builds on it.
