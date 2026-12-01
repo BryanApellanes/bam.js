@@ -12,8 +12,14 @@ export const MAX_AGE_SECONDS = 300;
 const ALLOWED_ALGORITHMS = ['sha256withecdsa'];
 const JSON_TYPE = 'application/json';
 
-/** Whether a host with default settings accepts this request's proof. headers has lower-case names. */
-export async function judgeProof(method, target, body, headers, publicKey, now, seenNonces, maxAge = MAX_AGE_SECONDS) {
+/**
+ * Whether a host accepts this request's proof. headers has lower-case names.
+ *
+ * acceptedVersions is the versions the host accepts (default: 1, as a host with default settings); audience
+ * is the host's canonical origin, which a version 2 proof must name.
+ */
+export async function judgeProof(method, target, body, headers, publicKey, now, seenNonces, maxAge = MAX_AGE_SECONDS,
+  { acceptedVersions = [1], audience } = {}) {
   const signature = headers['x-bam-body-signature'] ?? '';
   const timestamp = headers['x-bam-timestamp'] ?? '';
   const nonce = headers['x-bam-proof-nonce'] ?? '';
@@ -21,11 +27,16 @@ export async function judgeProof(method, target, body, headers, publicKey, now, 
   if (!signature.trim() || !/^[0-9]+$/.test(timestamp) || !isWellFormedNonce(nonce)) return false;
   if (Math.abs(Number(timestamp) - now) > maxAge || !isOriginForm(target)) return false;
   if (!ALLOWED_ALGORITHMS.includes(algorithm.trim().toLowerCase())) return false;
+  const versionText = headers['x-bam-proof-version'];
+  // Absent means 1. Present, it is one digit: '02' and '3' are refused, not read as 2 or ignored.
+  if (versionText !== undefined && versionText !== '1' && versionText !== '2') return false;
+  const version = versionText === undefined ? 1 : Number(versionText);
+  if (!acceptedVersions.includes(version)) return false;
   let der;
   let canonical;
   try {
     der = b64Decode(signature);
-    canonical = await compose(method, target, Number(timestamp), nonce, body);
+    canonical = await compose(method, target, Number(timestamp), nonce, body, version === 2 ? { version, audience } : {});
   } catch {
     return false;
   }
@@ -45,8 +56,10 @@ const NOTHING = new Uint8Array(0);
 /** Registered actors are admitted only when admit(handle) is called, unless admitEveryone is set. */
 export class StandInHost {
   constructor({ audience = 'https://standin.test', clock = () => Date.now() / 1000, tokenSeconds = 2700,
-    admitEveryone = false } = {}) {
+    admitEveryone = false, acceptedProofVersions = [1], requestProofAudience } = {}) {
     this.audience = audience;
+    this.acceptedProofVersions = acceptedProofVersions;
+    this.requestProofAudience = requestProofAudience;
     this.clock = clock;
     this.tokenSeconds = tokenSeconds;
     this.admitEveryone = admitEveryone;
@@ -132,7 +145,8 @@ export class StandInHost {
     }
     if (!this.nonces.has(actor)) this.nonces.set(actor, new Set());
     const accepted = await judgeProof(method, target, body, headers, this.registered.get(actor),
-      Math.floor(this.clock()), this.nonces.get(actor));
+      Math.floor(this.clock()), this.nonces.get(actor), MAX_AGE_SECONDS,
+      { acceptedVersions: this.acceptedProofVersions, audience: this.requestProofAudience });
     if (!accepted) return answer(401, { detail: 'Request proof failed.' }, 'application/problem+json');
     if (target.split('?')[0] === '/invoke') {
       const envelope = JSON.parse(new TextDecoder().decode(body));

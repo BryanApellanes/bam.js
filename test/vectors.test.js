@@ -3,8 +3,9 @@
 // The files in test/vectors are copied from bam.protocol's spec/vectors; test/vectors/SOURCE.md names the
 // commit. tools/sync-vectors.mjs refreshes them.
 import {
-  MemoryActorKeyStore, b64Decode, b64urlEncode, bodyDigest, canonicalSpki, compose, decodeToken, derToRaw, encodeToken,
-  fingerprintOf, fromHex, isOriginForm, isWellFormedNonce, rawToDer, splitTarget, toHex, utf8, verify, verifyToken,
+  MemoryActorKeyStore, ProofSigner, b64Decode, b64urlEncode, bodyDigest, canonicalOrigin, canonicalSpki, compose, decodeToken,
+  derToRaw, encodeToken, fingerprintOf, fromHex, isOriginForm, isWellFormedNonce, rawToDer, splitTarget, toHex, tryCanonicalOrigin,
+  utf8, verify, verifyToken,
 } from '../src/index.js';
 import { assert, jwkOf, readVector, test } from './support/harness.js';
 import { judgeProof } from './support/standin.js';
@@ -213,4 +214,58 @@ test('request proofs: the stand-in host judges each request as the real host did
     }
   }
   assert.ok(checked >= 22);
+});
+
+test('request proofs v2: canonicalises every audience the host accepts and refuses every one it refuses', async () => {
+  const document = await readVector('request-proof-v2.json');
+  for (const item of document.audiences) {
+    assert.equal(tryCanonicalOrigin(item.input), item.canonical, item.name);
+    assert.equal(canonicalOrigin(item.input), item.canonical, item.name);
+    // Canonical is a fixed point.
+    assert.equal(tryCanonicalOrigin(item.canonical), item.canonical, item.name);
+  }
+  for (const item of document.refusedAudiences) {
+    assert.equal(tryCanonicalOrigin(item.input), null, item.name);
+    assert.throws(() => canonicalOrigin(item.input), item.name);
+  }
+  assert.ok(document.audiences.length >= 11 && document.refusedAudiences.length >= 22);
+  // Schemes named after Object.prototype members are not http or https either.
+  for (const input of ['constructor://x.test', 'toString://x.test', '__proto__://x.test', 'hasOwnProperty://x.test:443']) {
+    assert.equal(tryCanonicalOrigin(input), null, input);
+    assert.throws(() => canonicalOrigin(input), input);
+  }
+});
+
+test('request proofs v2: composes the signed text of every case and agrees with the host on each verdict', async () => {
+  const document = await readVector('request-proof-v2.json');
+  const caller = publicKey(document.signingKey);
+  let verified = 0;
+  for (const item of document.cases) {
+    const lines = item.signedText.split('\n');
+    const version = lines[0] === 'BAM-REQUEST-PROOF-2' ? 2 : 1;
+    const headers = lowered(item.headers);
+    const text = await compose(item.method, item.target, Number(headers['x-bam-timestamp']), headers['x-bam-proof-nonce'],
+      fromHex(item.bodyHex), version === 2 ? { version, audience: lines[1] } : {});
+    assert.equal(text, item.signedText, item.name);
+    const verdict = await judgeProof(item.method, item.target, fromHex(item.bodyHex), headers, caller, document.nowUnixSeconds,
+      new Set(), document.maxAgeSeconds, { acceptedVersions: document.acceptedVersions, audience: canonicalOrigin(document.hostAudience) });
+    assert.equal(verdict, item.verified, item.name);
+    if (item.verified) verified += 1;
+  }
+  assert.ok(document.cases.length >= 8 && verified >= 2);
+});
+
+test('request proofs v2: version 1 takes no audience, version 2 needs an origin, and no other version exists', async () => {
+  const body = utf8('{}');
+  await assert.rejects(compose('GET', '/a', 1790000000, 'fixed-nonce-0001', body, { version: 2 }));
+  await assert.rejects(compose('GET', '/a', 1790000000, 'fixed-nonce-0001', body, { version: 2, audience: 'https://x.test/app' }));
+  await assert.rejects(compose('GET', '/a', 1790000000, 'fixed-nonce-0001', body, { version: 1, audience: 'https://x.test' }));
+  await assert.rejects(compose('GET', '/a', 1790000000, 'fixed-nonce-0001', body, { version: 3 }));
+  const text = await compose('GET', '/a', 1790000000, 'fixed-nonce-0001', body, { version: 2, audience: 'HTTPS://X.Test:443/' });
+  assert.equal(text.split('\n').slice(0, 2), ['BAM-REQUEST-PROOF-2', 'https://x.test']);
+  const keys = await MemoryActorKeyStore.create();
+  assert.throws(() => new ProofSigner(keys, { version: 2 }));
+  assert.throws(() => new ProofSigner(keys, { version: 2, audience: 'https://user@x.test' }));
+  assert.throws(() => new ProofSigner(keys, { version: 2, audience: 'https://x.test?q=1' }));
+  assert.throws(() => new ProofSigner(keys, { version: 0 }));
 });

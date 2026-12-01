@@ -72,14 +72,24 @@ console.log(response.status, new TextDecoder().decode(response.body));
   The file is not encrypted: WebCrypto cannot write a password-protected key file. Whoever can read
   the file can act as you. To keep the key somewhere better, pass your own key store: any object with
   `publicKey()`, `publicKeyPem()`, `fingerprint()` and `sign(bytes)`.
-- **One key per host.** A signed request does not yet name the host it is for
-  ([bam.protocol#112](https://github.com/BryanApellanes/bam.protocol/issues/112)), so a request
-  captured at one host can be replayed, for a few minutes, at another host that knows the same key. Do
-  not use one key at hosts that do not trust each other.
+- **Proof versions, and one key per host.** By default a signed request does not name the host it is
+  for (proof version 1), so a request captured at one host can be replayed, for a few minutes, at
+  another host that knows the same key. Version 2
+  ([bam.protocol#112](https://github.com/BryanApellanes/bam.protocol/issues/112)) signs the host's
+  origin as well, so that proof fails anywhere else. Turn it on once the host accepts it:
+  `{ proofVersion: 2 }`. The audience is the origin you pass to `ActorClient`; when the host's operator
+  configured a different one (the host is reached through another name), pass it as `proofAudience`.
+  bam.js never lowers the version because a host asks; a host that refuses it answers 401 with
+  `Bam-Proof-Versions`, and changing the setting is your decision. Until every host you use accepts
+  version 2, do not use one key at hosts that do not trust each other.
+- **The audience is ASCII.** An internationalised host is written in its `xn--` form
+  (`https://xn--bcher-kva.example`), and `http://127.1`-style spellings are refused rather than
+  rewritten, so every client signs the same bytes. `canonicalOrigin(origin)` shows what will be signed.
 - **HTTPS.** Plain `http` is accepted for a loopback address only. For a host on a network you trust,
   build the transport yourself: `{ transport: new FetchTransport(origin, { allowPlainHttp: true }) }`.
 - **Calling another origin from a page.** The browser asks the host first (CORS). The host has to
-  allow your page's origin, the `Authorization`, `Content-Type` and four `X-Bam-*` request headers,
+  allow your page's origin, the `Authorization`, `Content-Type` and the `X-Bam-*` request headers
+  (four, or five with `X-Bam-Proof-Version` for version 2),
   and expose `Retry-After` if you want it. bam.js sends no cookies.
 - **Targets fetch would rewrite.** A request is signed over its target exactly as written, and
   `fetch` tidies URLs before it sends them: it resolves `..`, encodes a space, and drops an empty
