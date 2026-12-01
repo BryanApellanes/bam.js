@@ -483,3 +483,62 @@ test('parts: the timeout is a number of milliseconds a timer can keep', () => {
   }
   for (const timeoutMs of [1, 30000, 2147483647]) new FetchTransport(ORIGIN, { timeoutMs });
 });
+
+test('flow: a version 2 proof for host A is accepted at A and refused at B, which admits the same key', async () => {
+  const clock = new Clock();
+  const keys = await MemoryActorKeyStore.create();
+  const hostA = new StandInHost({ clock: clock.read, admitEveryone: true, acceptedProofVersions: [2], requestProofAudience: 'https://a.example.test' });
+  const hostB = new StandInHost({ clock: clock.read, admitEveryone: true, acceptedProofVersions: [2], requestProofAudience: 'https://b.example.test' });
+  const toA = new ActorClient('https://a.example.test', 'ada', keys,
+    { audience: hostA.audience, clock: clock.read, transport: hostA.transport(), proofVersion: 2 });
+  await toA.register();
+  assert.equal((await toA.send('GET', '/things')).status, 200);
+  // The same client's proofs, for A, delivered to B: B registers the same key, and still refuses them.
+  const misdelivered = new ActorClient('https://a.example.test', 'ada', keys,
+    { audience: hostB.audience, clock: clock.read, transport: hostB.transport(), proofVersion: 2 });
+  await misdelivered.register();
+  assert.equal((await misdelivered.send('GET', '/things')).status, 401);
+  // Signed for B, they are accepted there.
+  const toB = new ActorClient('https://a.example.test', 'ada', keys,
+    { audience: hostB.audience, clock: clock.read, transport: hostB.transport(), proofVersion: 2, proofAudience: 'HTTPS://B.Example.Test:443' });
+  assert.equal((await toB.send('GET', '/things')).status, 200);
+});
+
+test('parts: version 1 is the default and sends no version header; version 2 sends it and names the host', async () => {
+  const keys = await MemoryActorKeyStore.create();
+  const fixed = { clock: () => 1790000000, nonceSource: () => 'fixed-nonce-0001' };
+  const v1 = await new ProofSigner(keys, fixed).sign('POST', '/a', utf8('{}'));
+  assert.equal('X-Bam-Proof-Version' in v1, false);
+  const signer = new ProofSigner(keys, { ...fixed, version: 2, audience: 'https://www.bamapps.net/' });
+  assert.equal([signer.version, signer.audience], [2, 'https://www.bamapps.net']);
+  const v2 = await signer.sign('POST', '/a', utf8('{}'));
+  assert.equal(v2['X-Bam-Proof-Version'], '2');
+  const judge = (headers, options) => judgeProof('POST', '/a', utf8('{}'), lowered(headers), keys.publicKey(), 1790000000, new Set(), 300, options);
+  const rollover = { acceptedVersions: [1, 2], audience: 'https://www.bamapps.net' };
+  assert.equal(await judge(v2, rollover), true);
+  assert.equal(await judge(v1, rollover), true);
+  assert.equal(await judge(v2, { acceptedVersions: [1, 2], audience: 'https://www.whoiam.is' }), false);
+  assert.equal(await judge(v1, { acceptedVersions: [2], audience: 'https://www.bamapps.net' }), false);
+  const { 'X-Bam-Proof-Version': _dropped, ...stripped } = v2;
+  assert.equal(await judge(stripped, rollover), false);
+});
+
+test('parts: the client signs version 2 for the origin it calls unless told otherwise, and never lowers the version', async () => {
+  const keys = await MemoryActorKeyStore.create();
+  // Each answer is a refusal asking for version 1. A client-signed request is not tried again, so one answer each.
+  const refusal = () => new Response(401, { 'bam-proof-versions': '1', 'content-type': 'application/problem+json' }, utf8('{"detail":"version"}'));
+  const transport = new RecordingTransport([refusal(), refusal()]);
+  const client = new ActorClient('https://api.example.test', 'ada', keys,
+    { audience: 'https://api.example.test', transport, serverTokens: false, proofVersion: 2 });
+  await client.send('GET', '/a');
+  const sent = lowered(transport.sent[0].headers);
+  assert.equal(sent['x-bam-proof-version'], '2');
+  assert.equal(await judgeProof('GET', '/a', new Uint8Array(0), sent, keys.publicKey(), Number(sent['x-bam-timestamp']), new Set(), 300,
+    { acceptedVersions: [2], audience: 'https://api.example.test' }), true);
+  // The host answered Bam-Proof-Versions: 1. The next request is still version 2.
+  await client.send('GET', '/b');
+  assert.equal(transport.sent.length, 2);
+  for (const request of transport.sent) assert.equal(lowered(request.headers)['x-bam-proof-version'], '2');
+  assert.throws(() => new ActorClient('https://api.example.test', 'ada', keys, { proofVersion: 3 }));
+  assert.throws(() => new ActorClient('https://api.example.test', 'ada', keys, { proofVersion: 2, proofAudience: 'https://api.example.test/base' }));
+});

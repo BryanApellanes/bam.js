@@ -75,6 +75,9 @@ function readJson(response, what) {
  * With serverTokens off, for a host in client-signed-only mode, each request carries a fresh
  * client-signed token and /actor/token is never called.
  * clock returns the time in seconds.
+ * proofVersion is the request-proof version to sign: 1 (the default) or 2. Version 2 names the host, so a
+ * proof made for one host fails at another; proofAudience is that host's origin as its operator configured
+ * it, and defaults to origin. The version never changes because a host asks.
  */
 export class ActorClient {
   #keyStore;
@@ -93,6 +96,8 @@ export class ActorClient {
     transport,
     clock = () => Date.now() / 1000,
     proofClock,
+    proofVersion = 1,
+    proofAudience,
     serverTokens = true,
     registerPath = '/actor/register',
     tokenPath = '/actor/token',
@@ -105,7 +110,13 @@ export class ActorClient {
     this.#clock = clock;
     this.#serverTokens = serverTokens;
     this.#paths = { register: registerPath, token: tokenPath, invoke: invokePath };
-    this.#proofs = new ProofSigner(keyStore, { clock: proofClock ?? clock });
+    // A version 2 proof names the host: by default the origin this client calls, unless the host's operator
+    // configured another (ActorAuth:RequestProofAudience, or the RequestProofAudiences entry for this name).
+    this.#proofs = new ProofSigner(keyStore, {
+      clock: proofClock ?? clock,
+      version: proofVersion,
+      audience: proofVersion === 2 ? (proofAudience ?? origin) : undefined,
+    });
   }
 
   /** When the current server token ends, in seconds, or 0 when there is none. */
