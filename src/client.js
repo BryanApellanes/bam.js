@@ -110,6 +110,10 @@ export class ActorClient {
     this.#clock = clock;
     this.#serverTokens = serverTokens;
     this.#paths = { register: registerPath, token: tokenPath, invoke: invokePath };
+    if (proofVersion !== 2 && proofAudience !== undefined && proofAudience !== null) {
+      // Refused rather than ignored: a caller who set an audience thinks proofs name the host, and with version 1 they don't.
+      throw new Error('proofAudience is used only with proofVersion: 2; a version 1 proof names no host.');
+    }
     // A version 2 proof names the host: by default the origin this client calls, unless the host's operator
     // configured another (ActorAuth:RequestProofAudience, or the RequestProofAudiences entry for this name).
     this.#proofs = new ProofSigner(keyStore, {

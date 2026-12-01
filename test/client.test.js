@@ -540,5 +540,7 @@ test('parts: the client signs version 2 for the origin it calls unless told othe
   assert.equal(transport.sent.length, 2);
   for (const request of transport.sent) assert.equal(lowered(request.headers)['x-bam-proof-version'], '2');
   assert.throws(() => new ActorClient('https://api.example.test', 'ada', keys, { proofVersion: 3 }));
+  assert.throws(() => new ActorClient('https://api.example.test', 'ada', keys, { proofAudience: 'https://api.example.test' }));
+  assert.throws(() => new ActorClient('https://api.example.test', 'ada', keys, { proofVersion: 1, proofAudience: 'https://api.example.test' }));
   assert.throws(() => new ActorClient('https://api.example.test', 'ada', keys, { proofVersion: 2, proofAudience: 'https://api.example.test/base' }));
 });

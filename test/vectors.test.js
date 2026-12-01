@@ -229,6 +229,11 @@ test('request proofs v2: canonicalises every audience the host accepts and refus
     assert.throws(() => canonicalOrigin(item.input), item.name);
   }
   assert.ok(document.audiences.length >= 11 && document.refusedAudiences.length >= 22);
+  // Schemes named after Object.prototype members are not http or https either.
+  for (const input of ['constructor://x.test', 'toString://x.test', '__proto__://x.test', 'hasOwnProperty://x.test:443']) {
+    assert.equal(tryCanonicalOrigin(input), null, input);
+    assert.throws(() => canonicalOrigin(input), input);
+  }
 });
 
 test('request proofs v2: composes the signed text of every case and agrees with the host on each verdict', async () => {

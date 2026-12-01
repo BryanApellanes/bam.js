@@ -43,7 +43,8 @@ export function tryCanonicalOrigin(origin) {
     return null;
   }
   const scheme = url.protocol.slice(0, -1);
-  if (!(scheme in DEFAULT_PORTS) || url.username !== '' || url.password !== '' || url.hostname === '') return null;
+  // Compared by name: `in` would also find Object.prototype's members, and accept 'constructor://x'.
+  if ((scheme !== 'http' && scheme !== 'https') || url.username !== '' || url.password !== '' || url.hostname === '') return null;
   // A trailing dot names the same host but would canonicalise as a different origin.
   if (url.hostname.endsWith('.')) return null;
   const host = url.hostname.toLowerCase();
