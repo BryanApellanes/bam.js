@@ -108,6 +108,37 @@ console.log(response.status, new TextDecoder().decode(response.body));
 - **Whole-number claims.** JavaScript reads `1.0` in JSON as the whole number 1, so bam.js accepts a
   token whose `iat` or `exp` is written that way. The C# host and bam.py do not. No host writes one.
 
+## Checking a content signature
+
+A SKIP content signature says which account signed a post, a photo or a video, and when
+(bam.protocol's `spec/content-signature.md`). `verifyContent(content, envelope, rules)` checks a file
+against its `.bamsig`, and `verifyInline(text, rules)` checks a post whose last line is
+`bam-signature:` plus base64url. Both take the exact bytes as `Uint8Array`s and mirror bam.protocol's
+C# `ContentSignatureVerifier`:
+
+1. the envelope and payload decode (`MalformedEnvelope`, `EnvelopeTooLarge`, `MalformedPayload`);
+2. the content's length and SHA-256 match (`ContentMismatch`);
+3. the signature is strict DER with a low S and verifies under the process certificate's P-256 key
+   (`NonCanonicalSignature`, `BadSignature`), and that certificate's critical `chainRef` names the
+   payload's account (`AccountMismatch`);
+4. your `rules.check(check)` decides the certificates and the chain, and the reference time
+   (`CertificateRefused` with its code).
+
+```js
+import { verifyInline, utf8 } from 'bam.js';
+
+const result = await verifyInline(utf8(postText), rules);
+if (result === null) console.log('no signature line');
+else if (result.verified) console.log(result.accountId, result.type, result.referenceTime, result.timeFromReceipt);
+else console.log(result.refusal, result.certificateCode, result.message);
+```
+
+`rules.check` gets `{ envelope, payload, processCertificate, deviceCertificate, processChainRef }`,
+with the certificates as DER bytes. It returns `{ accepted: true, referenceTime, timeFromReceipt }` or
+`{ accepted: false, code, message }`. The SKIP certificate and chain rules
+(socialkeyinfrastructure.io's `SkipContentCertificateRules`) aren't ported yet. Until they are, step 4
+is yours: anything but `accepted: true` is a refusal.
+
 ## Tests
 
     npm test                # Node: the vectors, the client against a stand-in host, real sockets
