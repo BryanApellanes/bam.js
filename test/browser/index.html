@@ -16,6 +16,7 @@
       await import('../vectors.test.js');
       await import('../client.test.js');
       await import('../wire.test.js');
+      await import('../content-signature.test.js');
       await import('./browser.test.js');
       const results = await harness.run();
       report.textContent = results.map((result) => (result.passed ? 'ok      ' : 'FAILED  ') + result.name +
