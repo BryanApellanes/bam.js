@@ -40,6 +40,9 @@ const FIELDS = ['account', 'type', 'length', 'sha256', 'signed'];
 const TYPE_PUNCTUATION = '!#$&-^_.+';
 const MAGIC = utf8(ENVELOPE_MAGIC);
 const PREFIX = utf8(INLINE_PREFIX);
+// An OID arc longer than this many base-128 bytes (224 bits) is refused: it keeps reading linear in the certificate's size
+// (bam.js#34 review). The longest arcs in use, 2.25.<uuid>, take 19.
+const MAXIMUM_ARC_BYTES = 32;
 const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 const HALF_ORDER = ORDER >> 1n;
@@ -178,6 +181,12 @@ export function isCanonicalSignature(der) {
 }
 
 /**
+ * Stricter inside tbsCertificate than bam.protocol's C# verifier, which leaves that to its platform's loader: a known
+ * divergence, which bam.protocol#202 moves into the spec.
+ *
+ * This checks the certificate's shape for steps 3 and 4; it is not X.509 validation (no signature, issuer, dates or
+ * key checks), so the certificate rules must re-check whatever they rely on.
+ *
  * Reads exactly one DER X.509 certificate, flat, the way the verifier needs it: the outer structure is DER with
  * minimal lengths and nothing after it, ecdsa-with-SHA256 is declared with no parameters both outside and inside
  * tbsCertificate, and every field of tbsCertificate down to its extensions reads as DER. Returns
@@ -232,7 +241,21 @@ export function chainRefOf(certificate) {
 }
 
 /**
+ * Step 4 for a page that can only show steps 1 to 3: refuses every envelope with the code `RulesNotPorted`, so nothing
+ * reads as verified. Pass it rather than a rules object that accepts.
+ */
+export const RULES_NOT_PORTED = Object.freeze({
+  check: () => ({ accepted: false, code: 'RulesNotPorted', message: 'The certificate and chain rules are not checked here, so this proves nothing about the account.' }),
+});
+
+/**
  * Verifies a detached signature over some content: the content's exact bytes, and the envelope's (a .bamsig file).
+ *
+ * Steps 1 to 3 do not establish the account. Whoever makes a process certificate writes its chainRef, so they prove only
+ * that some key signed the payload and that a certificate claims the payload's account. `verified` and `accountId` mean
+ * the account signed only when `rules.check` proves the process certificate chains, through the device certificate, to
+ * that account's key chain. A rules object that accepts without that check makes every forged post verify; never
+ * accept by default, and use {@link RULES_NOT_PORTED} where the rules aren't available.
  *
  * `rules` is step 4, the certificate and chain rules, as an object with `check(check)` returning (or resolving to)
  * { accepted: true, referenceTime, timeFromReceipt } or { accepted: false, code, message }. `check` carries
@@ -282,6 +305,9 @@ export async function verifyContent(content, envelope, rules) {
   if (!verdict || verdict.accepted !== true) {
     const code = typeof verdict?.code === 'string' && verdict.code.trim() ? verdict.code : 'Refused';
     return refused(Refusal.CertificateRefused, verdict?.message ?? 'The certificates or the chain were refused.', payload, code);
+  }
+  if (!Number.isSafeInteger(verdict.referenceTime) || verdict.referenceTime < 0) {
+    return refused(Refusal.CertificateRefused, 'The rules accepted without a reference time in Unix seconds.', payload, 'NoReferenceTime');
   }
   return {
     verified: true, refusal: Refusal.None, message: null, certificateCode: null, payload, accountId: payload.accountId, type: payload.type,
@@ -350,7 +376,8 @@ function readTbs(part, tbs) {
     const version = element(part, next.start, next.end);
     if (version.tag !== 0x02 || version.end !== next.end) return null;
     const number = derInteger(part.subarray(version.start, version.end));
-    if (number === null || number < 0n || number > 2n) return null;
+    // version is DEFAULT v1, so DER leaves an explicit v1 (0) out: only 1 (v2) and 2 (v3) may be written.
+    if (number !== 1n && number !== 2n) return null;
     next = element(part, next.end, tbs.end);
   }
   if (next.tag !== 0x02 || derInteger(part.subarray(next.start, next.end)) === null) return null;
@@ -363,16 +390,18 @@ function readTbs(part, tbs) {
   const subject = element(part, validity.end, tbs.end);
   if (!isName(part, subject)) return null;
   const spkiElement = element(part, subject.end, tbs.end);
-  if (spkiElement.tag !== 0x30) return null;
+  if (!isSubjectPublicKeyInfo(part, spkiElement)) return null;
   const spki = part.slice(spkiElement.offset, spkiElement.end);
   let position = spkiElement.end;
   let extensions = [];
   let last = 0;
   while (position < tbs.end) {
     const field = element(part, position, tbs.end);
-    const order = { 0x81: 1, 0xa1: 1, 0x82: 2, 0xa2: 2, 0xa3: 3 }[field.tag];
+    // The unique ids are IMPLICIT BIT STRINGs, so primitive in DER; extensions are an explicit [3].
+    const order = { 0x81: 1, 0x82: 2, 0xa3: 3 }[field.tag];
     if (!order || order <= last) return null;
     last = order;
+    if (order !== 3 && !isDerBitString(part, field)) return null;
     if (order === 3) {
       extensions = readExtensions(part, field);
       if (!extensions) return null;
@@ -433,7 +462,34 @@ function isValidity(part, validity) {
   if (validity.tag !== 0x30) return false;
   const notBefore = element(part, validity.start, validity.end);
   const notAfter = element(part, notBefore.end, validity.end);
-  return notAfter.end === validity.end && [notBefore.tag, notAfter.tag].every((tag) => tag === 0x17 || tag === 0x18);
+  return notAfter.end === validity.end && isTime(part, notBefore) && isTime(part, notAfter);
+}
+
+// A Time as RFC 5280 has it in DER: UTCTime YYMMDDHHMMSSZ or GeneralizedTime YYYYMMDDHHMMSSZ, a real date and time.
+function isTime(part, time) {
+  const length = time.end - time.start;
+  if (!((time.tag === 0x17 && length === 13) || (time.tag === 0x18 && length === 15)) || part[time.end - 1] !== 0x5a) return false;
+  let text = '';
+  for (let i = time.start; i < time.end - 1; i++) {
+    if (part[i] < 0x30 || part[i] > 0x39) return false;
+    text += String.fromCharCode(part[i]);
+  }
+  const at = text.length - 10;
+  const [month, day, hour, minute, second] = [0, 2, 4, 6, 8].map((offset) => Number(text.slice(at + offset, at + offset + 2)));
+  const year = time.tag === 0x17 ? Number(text.slice(0, 2)) : Number(text.slice(0, 4));
+  const days = new Date(Date.UTC(time.tag === 0x17 ? 2000 + year : year, month, 0)).getUTCDate();
+  return month >= 1 && month <= 12 && day >= 1 && day <= days && hour <= 23 && minute <= 59 && second <= 59;
+}
+
+// SubjectPublicKeyInfo's shape: SEQUENCE { AlgorithmIdentifier SEQUENCE { OID, optional parameters }, BIT STRING }.
+function isSubjectPublicKeyInfo(part, spki) {
+  if (spki.tag !== 0x30) return false;
+  const algorithm = element(part, spki.start, spki.end);
+  const key = element(part, algorithm.end, spki.end);
+  if (algorithm.tag !== 0x30 || key.tag !== 0x03 || key.end !== spki.end || !isDerBitString(part, key)) return false;
+  const oid = element(part, algorithm.start, algorithm.end);
+  if (oid.tag !== 0x06 || oidText(part.subarray(oid.start, oid.end)) === null) return false;
+  return oid.end === algorithm.end || element(part, oid.end, algorithm.end).end === algorithm.end;
 }
 
 // A BIT STRING as DER has it: an unused-bit count of 0 to 7, none for an empty string, and those bits zero.
@@ -479,8 +535,10 @@ function oidText(contents) {
   const arcs = [];
   let value = 0n;
   let first = true;
+  let arcBytes = 0;
   for (let i = 0; i < contents.length; i++) {
     if (value === 0n && contents[i] === 0x80) return null;
+    if (++arcBytes > MAXIMUM_ARC_BYTES) return null;
     value = (value << 7n) | BigInt(contents[i] & 0x7f);
     if ((contents[i] & 0x80) === 0) {
       if (first) {
@@ -491,6 +549,7 @@ function oidText(contents) {
         arcs.push(value);
       }
       value = 0n;
+      arcBytes = 0;
     }
   }
   return arcs.join('.');
@@ -500,7 +559,9 @@ function strictBase64Url(text) {
   if (text.length === 0 || text.length % 4 === 1) return null;
   let bits = 0;
   let count = 0;
-  const out = [];
+  // Sized up front: a long line costs its bytes once, not a number per byte (bam.js#34 review).
+  const out = new Uint8Array(Math.floor((text.length * 6) / 8));
+  let written = 0;
   for (const c of text) {
     const index = BASE64URL_ALPHABET.indexOf(c);
     if (index < 0) return null;
@@ -508,12 +569,12 @@ function strictBase64Url(text) {
     count += 6;
     if (count >= 8) {
       count -= 8;
-      out.push((bits >> count) & 0xff);
+      out[written++] = (bits >> count) & 0xff;
     }
   }
   // The final character's unused bits must be zero, so the text is the one encoding of its bytes.
   if ((bits & ((1 << count) - 1)) !== 0) return null;
-  return Uint8Array.from(out);
+  return out;
 }
 
 function decimal(text) {
@@ -525,12 +586,16 @@ function decimal(text) {
 function payloadProblem(payload) {
   if (typeof payload.accountId !== 'string' || !isHex64(payload.accountId)) return 'account is 64 lowercase hex digits.';
   if (!isMediaType(payload.type)) return 'type is a lowercase media type with no parameters (spec/content-signature.md, "Payload").';
-  const length = BigInt(payload.length);
-  if (length < 0n || length > MAXIMUM_INTEGER) return 'length is 0 to 2^53 - 1.';
+  if (!isWholeNumber(payload.length)) return 'length is 0 to 2^53 - 1.';
   if (typeof payload.sha256 !== 'string' || !isHex64(payload.sha256)) return 'sha256 is 64 lowercase hex digits.';
-  const signed = BigInt(payload.signed);
-  if (signed < 0n || signed > MAXIMUM_INTEGER) return 'signed is 0 to 2^53 - 1 Unix seconds.';
+  if (!isWholeNumber(payload.signed)) return 'signed is 0 to 2^53 - 1 Unix seconds.';
   return null;
+}
+
+// 0 to 2^53 - 1, as a number or a bigint.
+function isWholeNumber(value) {
+  if (typeof value === 'bigint') return value >= 0n && value <= MAXIMUM_INTEGER;
+  return Number.isSafeInteger(value) && value >= 0;
 }
 
 function isHex64(text) {

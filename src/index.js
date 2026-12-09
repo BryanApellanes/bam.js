@@ -14,6 +14,6 @@ export {
 export { b64Decode, b64Encode, b64urlDecode, b64urlEncode, bodyBytes, derToRaw, fromHex, rawToDer, toHex, utf8 } from './encoding.js';
 export {
   CHAIN_REF_OID, CONTENT_TAG, ContentSignatureError, ENVELOPE_MAGIC, INLINE_PREFIX, MALFORMED_CERTIFICATE, MAXIMUM_ENVELOPE_BYTES,
-  MAXIMUM_PART_BYTES, MAXIMUM_RECEIPTS, Refusal, chainRefOf, decodeChainRef, decodeEnvelope, decodePayload, encodePayload,
+  MAXIMUM_PART_BYTES, MAXIMUM_RECEIPTS, RULES_NOT_PORTED, Refusal, chainRefOf, decodeChainRef, decodeEnvelope, decodePayload, encodePayload,
   isCanonicalSignature, isMediaType, readCertificate, readInline, verifyContent, verifyInline,
 } from './content-signature.js';
