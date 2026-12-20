@@ -74,7 +74,10 @@ export class KeyHistoryReaderOptions {
  * global fetch by default) and `clock` a function giving the time in milliseconds (Date.now by default). A level or
  * options that can't be used throw a TypeError.
  *
- * Reads are public: no actor, no token, no request proof. Redirects are never followed.
+ * Reads are public: no actor, no token, no request proof. Redirects are never followed, and no cookies or referrer
+ * are sent. In a browser the repository must allow the page's origin, allow the If-None-Match request header and expose
+ * the ETag response header (CORS); a read the browser blocks is treated as an unreachable repository, so the reader falls
+ * back to a cached chain that reaches the seq, or answers unavailable.
  */
 export class KeyHistoryReader {
   #level;
@@ -118,7 +121,8 @@ export class KeyHistoryReader {
     signal?.throwIfAborted();
     const now = this.#clock();
     const cached = this.#cache.get(accountId) ?? null;
-    if (cached && cached.state.headSeq >= minimumHeadSeq && now - cached.fetchedAt < this.#options.cacheFor) {
+    // A clock that moved back since the fetch makes the entry stale, not fresh for longer.
+    if (cached && cached.state.headSeq >= minimumHeadSeq && now >= cached.fetchedAt && now - cached.fetchedAt < this.#options.cacheFor) {
       return found(cached.chain, cached.state, true);
     }
     const headers = { Accept: 'application/json' };
@@ -165,7 +169,7 @@ export class KeyHistoryReader {
     ended.catch(() => {});
     const exchange = (async () => {
       const response = await this.#fetch(address, {
-        method: 'GET', headers, redirect: 'manual', credentials: 'omit', cache: 'no-store', signal: controller.signal,
+        method: 'GET', headers, redirect: 'manual', credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store', signal: controller.signal,
       });
       const status = response.status;
       const etag = response.headers?.get?.('etag') ?? null;

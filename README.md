@@ -200,9 +200,18 @@ holds. One that differs is `Rewound`, and the one it holds stays.
   body included), breaks off, redirects or answers any other status, a cached chain that reaches the
   seq is used. It can't show a removal made since. With none, the answer is `unavailable`: treat it as
   unverified, never as valid.
-- **Redirects are not followed**, and the reader sends no cookies.
+- **Redirects are not followed**, and the reader sends no cookies and no referrer.
+- **In a browser,** the key repository must answer cross-origin reads: `Access-Control-Allow-Origin`
+  for your page's origin (or `*`), `Access-Control-Allow-Headers: If-None-Match`, and
+  `Access-Control-Expose-Headers: ETag`. Without them the browser blocks the read, and the reader
+  treats it as an unreachable repository: it uses a cached chain that reaches the seq, or answers
+  `unavailable`. Without the ETag header exposed, every revalidation fetches the whole document again.
+  (bam.protocol#256 adds these headers to the spec and the repository.)
 - **Aborting.** `lookup(accountId, seq, signal)` rejects with the signal's reason when you abort.
   The reader's own timeout is not an abort; it gives `unavailable` or the cached chain.
+
+To see it work, `node examples/key-history-demo.mjs` serves the vector documents from a loopback
+stand-in repository, looks the vector account up with a `dev` reader, and prints its key lines.
 
 `verifyAccountKeyChain(envelopes, { level })` verifies a chain you already have, and
 `decodeKeyHistory`, `projectKeyHistory` and `keyHistoryAgrees` are the reader's steps on their own.

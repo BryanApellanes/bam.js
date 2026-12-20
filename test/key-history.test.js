@@ -252,6 +252,18 @@ test('key history reader: revalidates with the ETag, keeps the chain on a 304, a
   assert.equal(repository.seen.length, 3);
 });
 
+test('key history reader: treats a cache entry from a clock that moved back as stale', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(9), '"h9"'), status(304));
+  const source = reader(repository.fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  time.now -= 10 * MINUTE;
+  const after = await source.lookup(ACCOUNT, 0);
+  assert.equal([after.kind, after.state.headSeq], ['found', 9]);
+  assert.equal(repository.seen.length, 2);
+  assert.equal(repository.seen[1].ifNoneMatch, '"h9"');
+});
+
 test('key history reader: answers a shorter chain with the cached one', async () => {
   const time = clock();
   const source = reader(scripted(json(documentAt(9)), json(documentAt(7))).fetch, time);
