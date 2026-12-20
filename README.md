@@ -159,6 +159,65 @@ It refuses what fails at step 3 (`BadSignature`), or for the device certificate 
 and the certificate rules, so for those certificates it can give a different refusal code. No valid
 vector is affected. bam.protocol#202 moves the strict reading into the spec.
 
+## Reading an account's keys
+
+An account's keys live in its account key chain: a signed, hash-linked log of which device keys speak
+for it (bam.protocol's `spec/account-key-chain.md`). A key repository publishes each chain at
+`{base}keys/{accountId}` (`spec/key-history.md`). The repository is a mirror, not a root of trust:
+`KeyHistoryReader` checks every document from genesis before it hands you a chain.
+
+```js
+import { KeyHistoryReader, RepositoryLevel } from 'bam.js';
+
+const reader = new KeyHistoryReader({
+  level: new RepositoryLevel({ level: 'dev', baseUri: 'https://dev.keys.example/' }),
+});
+
+const result = await reader.lookup(accountId, chainRef.seq);   // 64 hex digits; the seq you need, or 0
+if (result.kind === 'found') {
+  console.log(result.state.headSeq, result.state.keyStatusAt(fingerprint));   // current, removed or unknown
+  console.log(result.state.resolveChainRef(chainRef, fingerprint, 'device')); // Resolved, or why not
+} else {
+  console.log(result.kind, result.code, result.message);   // notFound, refused or unavailable
+}
+```
+
+What it checks, in order: the document is at most `maximumDocumentBytes` (`TooLarge`), reads as JSON
+under the spec's rules (`Malformed`), names the reader's level and the account asked for
+(`WrongLevel`, `WrongAccount`), its envelopes verify from genesis at that level (`Unverified`), and its
+head and key lines agree with them (`ProjectionDisagrees`). Then it compares the chain with the one it
+already holds for the account. A longer chain replaces it. A shorter one is answered with the one it
+holds. One that differs is `Rewound`, and the one it holds stays.
+
+- **Levels.** A reader is for one level, `dev`, `test` or `prod`, and has no default. It refuses
+  another level's document, and the verifier refuses a chain whose genesis names another level.
+- **The cache.** A chain that reaches the seq you ask for is used for `cacheFor` (5 minutes) without
+  asking again; after that the reader asks with `If-None-Match`. A 404 is `notFound`, but the reader
+  keeps the chain it held, so a repository can't make it forget one. The cache holds at most
+  `maximumCachedAccounts` accounts and `maximumCachedBytes` of envelopes, and the oldest go first. A
+  restart forgets it.
+- **Offline.** When the repository can't be reached, takes longer than `fetchTimeout` (10 seconds,
+  body included), breaks off, redirects or answers any other status, a cached chain that reaches the
+  seq is used. It can't show a removal made since. With none, the answer is `unavailable`: treat it as
+  unverified, never as valid.
+- **Redirects are not followed**, and the reader sends no cookies and no referrer.
+- **In a browser,** the key repository must answer cross-origin reads: `Access-Control-Allow-Origin`
+  for your page's origin (or `*`), `Access-Control-Allow-Headers: If-None-Match`, and
+  `Access-Control-Expose-Headers: ETag`. Without them the browser blocks the read, and the reader
+  treats it as an unreachable repository: it uses a cached chain that reaches the seq, or answers
+  `unavailable`. Without the ETag header exposed, every revalidation fetches the whole document again.
+  (bam.protocol#256 adds these headers to the spec and the repository.)
+- **Aborting.** `lookup(accountId, seq, signal)` rejects with the signal's reason when you abort.
+  The reader's own timeout is not an abort; it gives `unavailable` or the cached chain.
+
+To see it work, `node examples/key-history-demo.mjs` serves the vector documents from a loopback
+stand-in repository, looks the vector account up with a `dev` reader, and prints its key lines.
+
+`verifyAccountKeyChain(envelopes, { level })` verifies a chain you already have, and
+`decodeKeyHistory`, `projectKeyHistory` and `keyHistoryAgrees` are the reader's steps on their own.
+Entries signed by a recovery passkey, and `reset-devices`, are refused as `NotYetSupported` until
+bam.protocol#103 part C defines their rules. The C# verifier does the same.
+
 ## Tests
 
     npm test                # Node: the vectors, the client against a stand-in host, real sockets

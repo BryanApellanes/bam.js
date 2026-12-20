@@ -78,6 +78,33 @@ export function b64urlDecode(text) {
   return b64Decode(text.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - (text.length % 4)) % 4));
 }
 
+const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+/**
+ * Reads base64url without padding in its one spelling, or returns null: no padding, nothing outside the alphabet, and
+ * the last character's unused bits zero, so no two texts name the same bytes. An empty text is null too.
+ */
+export function strictB64urlDecode(text) {
+  if (typeof text !== 'string' || text.length === 0 || text.length % 4 === 1) return null;
+  let bits = 0;
+  let count = 0;
+  // Sized up front: a long line costs its bytes once, not a number per byte (bam.js#34 review).
+  const out = new Uint8Array(Math.floor((text.length * 6) / 8));
+  let written = 0;
+  for (const c of text) {
+    const index = BASE64URL_ALPHABET.indexOf(c);
+    if (index < 0) return null;
+    bits = ((bits << 6) | index) & 0xffffff;
+    count += 6;
+    if (count >= 8) {
+      count -= 8;
+      out[written++] = (bits >> count) & 0xff;
+    }
+  }
+  if ((bits & ((1 << count) - 1)) !== 0) return null;
+  return out;
+}
+
 function readInteger(der, offset) {
   if (der[offset] !== 0x02) throw new Error('Not a DER signature.');
   const length = der[offset + 1];

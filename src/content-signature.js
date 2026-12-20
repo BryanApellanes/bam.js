@@ -4,7 +4,7 @@
 //
 // Every part of an envelope comes from anyone, so nothing here reads ASN.1 recursively: certificates are read
 // element by element, a fixed number of levels deep, and every length is checked against what holds it.
-import { fromUtf8, toHex, utf8 } from './encoding.js';
+import { fromUtf8, strictB64urlDecode, toHex, utf8 } from './encoding.js';
 
 /** The payload's tag. */
 export const CONTENT_TAG = 'BAM-CONTENT-1';
@@ -43,7 +43,6 @@ const PREFIX = utf8(INLINE_PREFIX);
 // An OID arc longer than this many base-128 bytes (224 bits) is refused: it keeps reading linear in the certificate's size
 // (bam.js#34 review). The longest arcs in use, 2.25.<uuid>, take 19.
 const MAXIMUM_ARC_BYTES = 32;
-const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 const HALF_ORDER = ORDER >> 1n;
 // ecdsa-with-SHA256 with its parameters absent: the only signature algorithm a certificate here may declare.
@@ -167,7 +166,7 @@ export function readInline(text) {
     if (byte >= 0x80) return { kind: 'Malformed', content, envelope: new Uint8Array(0) };
     ascii += String.fromCharCode(byte);
   }
-  const envelope = strictBase64Url(ascii);
+  const envelope = strictB64urlDecode(ascii);
   return envelope === null ? { kind: 'Malformed', content, envelope: new Uint8Array(0) } : { kind: 'Signed', content, envelope };
 }
 
@@ -553,28 +552,6 @@ function oidText(contents) {
     }
   }
   return arcs.join('.');
-}
-
-function strictBase64Url(text) {
-  if (text.length === 0 || text.length % 4 === 1) return null;
-  let bits = 0;
-  let count = 0;
-  // Sized up front: a long line costs its bytes once, not a number per byte (bam.js#34 review).
-  const out = new Uint8Array(Math.floor((text.length * 6) / 8));
-  let written = 0;
-  for (const c of text) {
-    const index = BASE64URL_ALPHABET.indexOf(c);
-    if (index < 0) return null;
-    bits = (bits << 6) | index;
-    count += 6;
-    if (count >= 8) {
-      count -= 8;
-      out[written++] = (bits >> count) & 0xff;
-    }
-  }
-  // The final character's unused bits must be zero, so the text is the one encoding of its bytes.
-  if ((bits & ((1 << count) - 1)) !== 0) return null;
-  return out;
 }
 
 function decimal(text) {

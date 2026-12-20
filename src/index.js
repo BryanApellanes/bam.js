@@ -11,9 +11,21 @@ export {
   KNOWN_VERSIONS, VERSION, VERSION_2, bodyDigest, canonicalOrigin, compose, isOriginForm, isWellFormedNonce, splitTarget,
   tryCanonicalOrigin,
 } from './canonical.js';
-export { b64Decode, b64Encode, b64urlDecode, b64urlEncode, bodyBytes, derToRaw, fromHex, rawToDer, toHex, utf8 } from './encoding.js';
+export {
+  b64Decode, b64Encode, b64urlDecode, b64urlEncode, bodyBytes, derToRaw, fromHex, rawToDer, strictB64urlDecode, toHex, utf8,
+} from './encoding.js';
 export {
   CHAIN_REF_OID, CONTENT_TAG, ContentSignatureError, ENVELOPE_MAGIC, INLINE_PREFIX, MALFORMED_CERTIFICATE, MAXIMUM_ENVELOPE_BYTES,
   MAXIMUM_PART_BYTES, MAXIMUM_RECEIPTS, RULES_NOT_PORTED, Refusal, chainRefOf, decodeChainRef, decodeEnvelope, decodePayload, encodePayload,
   isCanonicalSignature, isMediaType, readCertificate, readInline, verifyContent, verifyInline,
 } from './content-signature.js';
+export {
+  ACCOUNT_KEY_MAGIC, ACCOUNT_KEY_MAXIMUM_ENTRIES, ACCOUNT_KEY_MAXIMUM_ENVELOPE_BYTES, ACCOUNT_KEY_MAXIMUM_PART_BYTES, ACCOUNT_KEY_TAG,
+  AccountKeyCodecError, AccountKeyRefusal, AccountKeyState, ChainRefResolution, LEVELS, MAXIMUM_NAME_LENGTH, SignatureKind,
+  accountKeyChainOptions, canonicalizeSignature, decodeAccountKeyEntry, decodeAccountKeyEnvelope, encodeAccountKeyEntry,
+  encodeAccountKeyEnvelope, envelopeHash, verifyAccountKeyChain, wholeNumber,
+} from './account-key-chain.js';
+export {
+  MAXIMUM_DOCUMENT_DEPTH, RepositoryLevel, decodeKeyHistory, encodeKeyHistory, keyHistoryAgrees, projectKeyHistory,
+} from './key-history.js';
+export { KeyHistoryReader, KeyHistoryReaderOptions, LookupRefusal, MAXIMUM_FETCH_TIMEOUT } from './key-history-reader.js';
