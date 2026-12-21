@@ -1,84 +1,29 @@
 // Holds the key history codec, projection and reader (bam.js#36) to bam.protocol's key-history.json, and the reader to
-// the cases bam.protocol's HttpAccountChainSourceShould covers. The repository is a scripted fetch.
+// the cases bam.protocol's HttpAccountChainSourceShould covers, as bam.py's key history reader tests port them: the
+// cache, shared fetches and remembered answers (bam.protocol#260, bam.js#38), staleness and the home domain
+// (bam.protocol#249, bam.js#39). How the reader judges fetched chains (bam.protocol#273, bam.js#47) is in
+// key-history-reader-push.test.js. The repository is a scripted fetch.
 import {
-  KeyHistoryReader, KeyHistoryReaderOptions, LookupRefusal, MAXIMUM_FETCH_TIMEOUT, RepositoryLevel, b64Decode, decodeKeyHistory,
-  encodeKeyHistory, keyHistoryAgrees, projectKeyHistory, utf8, verifyAccountKeyChain,
+  AccountKeyChainPush,
+  KeyHistoryReader, KeyHistoryReaderOptions, LookupRefusal, MAXIMUM_FETCH_TIMEOUT, MAXIMUM_REPLAY_INTERVAL, RepositoryLevel,
+  b64Decode, decodeKeyHistory, encodeKeyHistory, keyHistoryAgrees, projectKeyHistory, utf8, verifyAccountKeyChain,
 } from '../src/index.js';
-import { assert, readVector, test } from './support/harness.js';
+import { assert, test } from './support/harness.js';
+import {
+  ACCOUNT, BASE, HOME, HOUR, MINUTE, SECOND, START, broken, bytes, clock, devLevel, documentAt, envelopeBytes, forked, gated, homeLevel, json,
+  otherAccountDocument, reader, readerWithHome, routed, scripted, settle, status, toHome, unreachable, vectors,
+} from './support/repository.js';
 
-const vectors = await readVector('key-history.json');
-const ACCOUNT = vectors.accountId;
-const BASE = 'https://dev.keys.example/';
-const START = Date.UTC(2026, 11, 19);
-const MINUTE = 60000;
-const documentAt = (headSeq) => vectors.documents.find((item) => item.headSeq === headSeq).documentJson;
-const forked = () => vectors.forkedDocument.documentJson;
-const devLevel = () => new RepositoryLevel({ level: 'dev', baseUri: BASE });
-const decoded = (json) => decodeKeyHistory(utf8(json));
+const decoded = (text) => decodeKeyHistory(utf8(text));
+const DEFAULTS = new KeyHistoryReaderOptions();
+const REFETCH_AFTER = DEFAULTS.refetchAfter;
+const NOT_FOUND_FOR = DEFAULTS.notFoundFor;
+const ONE_HOUR_STALE = { maximumStaleFor: HOUR };
 
-/** The refused "another account" document with its account id set to its own genesis key's, which makes it valid. */
-function otherAccountDocument() {
-  const document = JSON.parse(vectors.refusedDocuments.find((item) => item.name.startsWith('another account')).documentJson);
-  document.accountId = document.keys[0].fingerprint;
-  return JSON.stringify(document);
+/** A found result, with the head seq and fromCache asked for (either may be left out). */
+function isFound(result, headSeq, fromCache) {
+  return result?.kind === 'found' && (headSeq === undefined || result.state.headSeq === headSeq) && (fromCache === undefined || result.fromCache === fromCache);
 }
-
-function envelopeBytes(json) {
-  return JSON.parse(json).envelopes.reduce((sum, text) => sum + b64Decode(text).length, 0);
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// A scripted repository
-
-const json = (text, etag = null) => () => new Response(text, { status: 200, headers: etag ? { 'content-type': 'application/json', etag } : { 'content-type': 'application/json' } });
-const bytes = (body) => () => new Response(body, { status: 200 });
-const status = (code, headers = {}) => () => new Response(null, { status: code, headers });
-const unreachable = () => null;
-
-/** A body that sends eight bytes and then never finishes (stall) or breaks off as a dropped connection does. */
-const broken = (stall) => () => new Response(new ReadableStream({
-  start(controller) {
-    controller.enqueue(utf8('{{{{{{{{'));
-  },
-  pull(controller) {
-    if (stall) return new Promise(() => {});
-    controller.error(new TypeError('The connection was reset.'));
-    return undefined;
-  },
-}), { status: 200 });
-
-/** Answers each request with the next scripted answer (the last one repeats) and records what was asked. */
-function scripted(...answers) {
-  const seen = [];
-  let last = null;
-  const fetch = async (url, init) => {
-    seen.push({ url, ifNoneMatch: init.headers['If-None-Match'] ?? null, init });
-    last = answers.length > 0 ? answers.shift() : last;
-    const response = last?.();
-    if (!response) throw new TypeError('fetch failed: the repository is unreachable.');
-    return response;
-  };
-  return { fetch, seen };
-}
-
-/** A repository whose answers the test releases one by one, in any order, so lookups can overlap. */
-function gated() {
-  const pending = [];
-  const fetch = (url, init) => new Promise((resolve) => pending.push({ url, init, resolve }));
-  return { fetch, pending, answer: (index, make) => pending[index].resolve(make()) };
-}
-
-function clock() {
-  const time = { now: START };
-  time.read = () => time.now;
-  return time;
-}
-
-function reader(fetch, time = clock(), options = {}) {
-  return new KeyHistoryReader({ level: devLevel(), options, fetch, clock: time.read });
-}
-
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 // ---------------------------------------------------------------------------------------------------------------
 // Documents and the projection
@@ -173,6 +118,9 @@ test('key history: the forked document is valid alone', async () => {
 // ---------------------------------------------------------------------------------------------------------------
 // Levels and options
 
+// ---------------------------------------------------------------------------------------------------------------
+// Levels and options
+
 test('key history: a repository level and the reader options say what is wrong with them', () => {
   const problem = (fields) => new RepositoryLevel({ level: 'dev', baseUri: BASE, ...fields }).problem();
   assert.equal(problem({}), null);
@@ -192,13 +140,41 @@ test('key history: a repository level and the reader options say what is wrong w
   const options = (fields) => new KeyHistoryReaderOptions(fields).problem();
   assert.equal(options({}), null);
   assert.equal(options({ maximumDocumentBytes: 1000, maximumCachedBytes: 750, fetchTimeout: MAXIMUM_FETCH_TIMEOUT }), null);
+  assert.equal(options({ refetchAfter: 0, notFoundFor: 0 }), null);
+  assert.equal(options({ refetchAfter: MAXIMUM_REPLAY_INTERVAL, notFoundFor: MAXIMUM_REPLAY_INTERVAL }), null);
   for (const fields of [{ cacheFor: -1 }, { cacheFor: Number.NaN }, { fetchTimeout: 0 }, { fetchTimeout: MAXIMUM_FETCH_TIMEOUT + 1 }, { maximumCachedBytes: 0 },
-    { maximumDocumentBytes: 1000, maximumCachedBytes: 749 }, { maximumEntries: 0 }, { maximumCachedAccounts: 0 }, { maximumDocumentBytes: 0.5 }]) {
+    { maximumDocumentBytes: 1000, maximumCachedBytes: 749 }, { maximumEntries: 0 }, { maximumCachedAccounts: 0 }, { maximumDocumentBytes: 0.5 },
+    { fetchTimeout: Number.NaN }, { maximumEntries: true }, { refetchAfter: -1 }, { refetchAfter: MAXIMUM_REPLAY_INTERVAL + 1 }, { notFoundFor: -1 },
+    { notFoundFor: MAXIMUM_REPLAY_INTERVAL + 1 }, { refetchAfter: Number.NaN }, { notFoundFor: true }, { relyingParties: 'whoiam.is' }]) {
     assert.ok(options(fields), JSON.stringify(fields));
   }
   assert.throws(() => new KeyHistoryReader({ level: new RepositoryLevel({ level: 'dev', baseUri: 'http://keys.example/' }), fetch: () => {} }));
   assert.throws(() => new KeyHistoryReader({ level: devLevel(), options: { fetchTimeout: 0 }, fetch: () => {} }));
   assert.throws(() => new KeyHistoryReader({ fetch: () => {} }));
+  assert.ok(assert.throws(() => new KeyHistoryReader({ level: devLevel(), logger: {} })) instanceof TypeError);
+});
+
+test('key history: the staleness limit is positive or null, and never shorter than cacheFor', () => {
+  const options = (fields) => new KeyHistoryReaderOptions(fields).problem();
+  for (const maximumStaleFor of [0, -1, Number.NaN, true, '1']) assert.ok(options({ maximumStaleFor }), String(maximumStaleFor));
+  assert.equal(options({ maximumStaleFor: null }), null);
+  assert.equal(new KeyHistoryReaderOptions().maximumStaleFor, 24 * HOUR);
+  assert.equal(new KeyHistoryReaderOptions({ maximumStaleFor: null }).maximumStaleFor, null, 'null is no bound, not the default');
+  assert.equal([DEFAULTS.refetchAfter, DEFAULTS.notFoundFor, DEFAULTS.relyingParties], [15 * SECOND, MINUTE, null]);
+  assert.ok(options({ cacheFor: 2 * HOUR, maximumStaleFor: HOUR }));
+  assert.equal(options({ cacheFor: HOUR, maximumStaleFor: HOUR }), null);
+  assert.equal(options({ cacheFor: 72 * HOUR, maximumStaleFor: null }), null);
+});
+
+test('key history reader: refuses a home domain it cannot use', () => {
+  const dev = devLevel();
+  for (const bad of [new RepositoryLevel({ level: 'prod', baseUri: HOME }), new RepositoryLevel({ level: 'dev', baseUri: dev.baseUri }),
+    new RepositoryLevel({ level: 'dev', baseUri: 'http://whoiam.example/' }), HOME]) {
+    const error = assert.throws(() => new KeyHistoryReader({ level: dev, homeDomain: bad }), JSON.stringify(bad));
+    assert.ok(error instanceof TypeError, error.message);
+  }
+  assert.equal(new KeyHistoryReader({ level: dev, homeDomain: homeLevel() }).homeDomain.baseUri, HOME);
+  assert.equal(new KeyHistoryReader({ level: dev }).homeDomain, null);
 });
 
 test('key history reader: an account id that is not 64 hex digits never reaches a URL', async () => {
@@ -208,24 +184,27 @@ test('key history reader: an account id that is not 64 hex digits never reaches 
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// The reader, as HttpAccountChainSourceShould covers it
+// The cache
 
 test('key history reader: fetches once, then serves from the cache', async () => {
   const repository = scripted(json(documentAt(9)));
   const source = reader(repository.fetch);
   const first = await source.lookup(ACCOUNT, 0);
   const second = await source.lookup(ACCOUNT, 9);
-  assert.equal([first.kind, first.fromCache, first.state.headSeq, first.chain.length], ['found', false, 9, 10]);
-  assert.equal([second.kind, second.fromCache], ['found', true]);
+  assert.equal([first.kind, first.fromCache, first.state.headSeq, first.chain.length, first.fetchedAt], ['found', false, 9, 10, START]);
+  assert.equal([second.kind, second.fromCache, second.fetchedAt], ['found', true, START]);
   assert.equal(repository.seen.length, 1);
   assert.equal(repository.seen[0].url, BASE + 'keys/' + ACCOUNT);
   assert.equal([repository.seen[0].init.method, repository.seen[0].init.headers.Accept, repository.seen[0].init.redirect], ['GET', 'application/json', 'manual']);
+  assert.equal(repository.seen[0].ifNoneMatch, null);
 });
 
 test('key history reader: fetches again when the cached chain does not reach the seq asked for', async () => {
+  const time = clock();
   const repository = scripted(json(documentAt(7)), json(documentAt(9)));
-  const source = reader(repository.fetch);
+  const source = reader(repository.fetch, time);
   assert.equal((await source.lookup(ACCOUNT, 0)).state.headSeq, 7);
+  time.now += REFETCH_AFTER;
   assert.equal((await source.lookup(ACCOUNT, 9)).chain.length, 10);
   assert.equal(repository.seen.length, 2);
 });
@@ -250,6 +229,18 @@ test('key history reader: revalidates with the ETag, keeps the chain on a 304, a
   time.now += MINUTE;
   assert.equal((await source.lookup(ACCOUNT, 0)).fromCache, true);
   assert.equal(repository.seen.length, 3);
+});
+
+test('key history reader: keeps no ETag that is not an entity tag', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(9), 'h9'), json(documentAt(9), 'W/"h9"'), status(304));
+  const source = reader(repository.fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  await source.lookup(ACCOUNT, 0);
+  assert.equal(repository.seen.map((seen) => seen.ifNoneMatch), [null, null, 'W/"h9"']);
 });
 
 test('key history reader: treats a cache entry from a clock that moved back as stale', async () => {
@@ -281,42 +272,278 @@ test('key history reader: refuses a chain that forks below the cached head as Re
   time.now += 6 * MINUTE;
   const fork = await source.lookup(ACCOUNT, 0);
   assert.equal([fork.kind, fork.code], ['refused', LookupRefusal.Rewound]);
+  assert.ok(fork.message.includes('forks'), fork.message);
+  // The cached head 9 is still there: with the repository gone, it answers once the refusal is no longer replayed.
+  time.now += REFETCH_AFTER;
   const kept = await source.lookup(ACCOUNT, 9);
   assert.equal([kept.kind, kept.fromCache, kept.state.headSeq], ['found', true, 9]);
   // And the reverse: a reader that verified the fork refuses head 9.
   const other = reader(scripted(json(forked()), json(documentAt(9))).fetch, time);
   await other.lookup(ACCOUNT, 0);
+  time.now += REFETCH_AFTER;
   const head9 = await other.lookup(ACCOUNT, 9);
   assert.equal([head9.kind, head9.code], ['refused', LookupRefusal.Rewound]);
 });
 
-test('key history reader: keeps the cached head when overlapping lookups are answered out of order', async () => {
+test('key history reader: a 404 is not found, but the cached head stays the anchor', async () => {
+  const time = clock();
+  const source = reader(scripted(json(documentAt(9)), status(404), json(forked()), json(documentAt(7))).fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  const missing = await source.lookup(ACCOUNT, 0);
+  time.now += NOT_FOUND_FOR;
+  const fork = await source.lookup(ACCOUNT, 0);
+  time.now += REFETCH_AFTER;
+  const older = await source.lookup(ACCOUNT, 0);
+  assert.equal(missing, { kind: 'notFound' });
+  assert.equal([fork.kind, fork.code], ['refused', LookupRefusal.Rewound]);
+  assert.equal([older.kind, older.state.headSeq], ['found', 9]);
+});
+
+test('key history reader: a 304 with nothing cached is unavailable', async () => {
+  assert.equal((await reader(scripted(status(304)).fetch).lookup(ACCOUNT, 0)).kind, 'unavailable');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared fetches (bam.protocol#260)
+
+/** A reader whose cached head 7 is six minutes old, on a gated repository that has answered once. */
+async function seeded(etag = null) {
   const time = clock();
   const repository = gated();
   const source = reader(repository.fetch, time);
   const seed = source.lookup(ACCOUNT, 0);
   await settle();
-  repository.answer(0, json(documentAt(7), '"h7"'));
-  await seed;
+  repository.answer(0, json(documentAt(7), etag));
+  assert.ok(isFound(await seed, 7));
   time.now += 6 * MINUTE;
-  const slow200 = source.lookup(ACCOUNT, 0);
-  const slow304 = source.lookup(ACCOUNT, 0);
-  const fast = source.lookup(ACCOUNT, 9);
+  return { time, repository, source };
+}
+
+test('key history reader: concurrent lookups for one account share one request', async () => {
+  const { repository, source } = await seeded('"h7"');
+  const asking = source.lookup(ACCOUNT, 0);
+  const joining = source.lookup(ACCOUNT, 0);
+  const joiningFor9 = source.lookup(ACCOUNT, 9);
   await settle();
-  assert.equal(repository.pending.length, 4);
-  repository.answer(3, json(documentAt(9), '"h9"'));
-  const newer = await fast;
-  repository.answer(1, json(documentAt(7), '"h7"'));
-  repository.answer(2, status(304));
-  const older200 = await slow200;
-  const older304 = await slow304;
+  assert.equal(repository.pending.length, 2);
+  repository.answer(1, json(documentAt(9), '"h9"'));
+  const [asked, joined, joinedFor9] = [await asking, await joining, await joiningFor9];
   const afterwards = await source.lookup(ACCOUNT, 0);
-  assert.equal([newer.kind, newer.fromCache, newer.state.headSeq], ['found', false, 9]);
-  assert.equal([older200.kind, older200.state.headSeq], ['found', 9], 'the late 200 with head 7 is answered with head 9');
-  assert.equal([older304.kind, older304.state.headSeq], ['found', 9], 'the late 304 for head 7 is answered with head 9');
-  assert.equal([afterwards.kind, afterwards.fromCache, afterwards.state.headSeq], ['found', true, 9]);
-  assert.equal(repository.pending.length, 4);
+  assert.ok(isFound(asked, 9, false), JSON.stringify(asked.kind));
+  assert.ok(isFound(joined, 9));
+  assert.ok(isFound(joinedFor9, 9));
+  assert.ok(isFound(afterwards, 9, true));
+  assert.equal(repository.pending.length, 2);
 });
+
+test('key history reader: each lookup falls back for its own seq when a shared fetch fails', async () => {
+  const { repository, source } = await seeded();
+  const reaching = source.lookup(ACCOUNT, 7);
+  const beyond = source.lookup(ACCOUNT, 9);
+  await settle();
+  repository.answer(1, status(500));
+  const [reached, past] = [await reaching, await beyond];
+  const replayed = await source.lookup(ACCOUNT, 9);
+  assert.ok(isFound(reached, 7, true));
+  assert.equal([past.kind, replayed.kind], ['unavailable', 'unavailable']);
+  assert.ok(past.message.includes('500'), past.message);
+  assert.equal(repository.pending.length, 2);
+});
+
+test('key history reader: an unexpected failure reaches every lookup sharing the fetch, and the next lookup asks again', async () => {
+  let failing = true;
+  const real = new AccountKeyChainPush({ level: 'dev', maximumEntries: 1024 });
+  const push = {
+    async judge(accepted, pushed) {
+      if (failing) {
+        failing = false;
+        throw new Error('the judge broke');
+      }
+      return real.judge(accepted, pushed);
+    },
+  };
+  const time = clock();
+  const repository = scripted(json(documentAt(7)), json(documentAt(9)));
+  const source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, push });
+  await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  const first = source.lookup(ACCOUNT, 0);
+  const second = source.lookup(ACCOUNT, 9);
+  assert.equal((await assert.rejects(first)).message, 'the judge broke');
+  assert.equal((await assert.rejects(second)).message, 'the judge broke');
+  // The slot was cleared and nothing remembered, so the next lookup asks.
+  const third = await source.lookup(ACCOUNT, 9);
+  assert.ok(isFound(third, 9, false));
+  assert.equal(repository.seen.length, 3);
+});
+
+test("key history reader: the caller's abort propagates as an abort, apart from the reader's own timeout", async () => {
+  const time = clock();
+  const repository = gated();
+  const source = reader(repository.fetch, time);
+  const caller = new AbortController();
+  const pending = source.lookup(ACCOUNT, 0, caller.signal);
+  await settle();
+  caller.abort();
+  const error = await assert.rejects(pending);
+  assert.equal(error.name, 'AbortError');
+  assert.equal(repository.pending[0].init.signal.aborted, true, 'the fetch was told to stop');
+  const before = new AbortController();
+  before.abort(new Error('gone'));
+  assert.equal((await assert.rejects(source.lookup(ACCOUNT, 0, before.signal))).message, 'gone');
+  assert.equal(repository.pending.length, 1, 'nothing sent after an abort');
+  // An abort during the body read propagates too, even with a cached chain to fall back to.
+  const cachedSource = reader(scripted(json(documentAt(9)), broken(true)).fetch, time);
+  await cachedSource.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  const during = new AbortController();
+  const reading = cachedSource.lookup(ACCOUNT, 9, during.signal);
+  await settle();
+  during.abort();
+  assert.equal((await assert.rejects(reading)).name, 'AbortError');
+});
+
+test('key history reader: one caller aborting leaves a shared fetch going for the others', async () => {
+  const repository = gated();
+  const source = reader(repository.fetch);
+  const leaving = new AbortController();
+  const left = source.lookup(ACCOUNT, 0, leaving.signal);
+  const staying = new AbortController();
+  const stays = source.lookup(ACCOUNT, 0, staying.signal);
+  const plain = source.lookup(ACCOUNT, 0);
+  await settle();
+  leaving.abort();
+  assert.equal((await assert.rejects(left)).name, 'AbortError');
+  assert.equal(repository.pending[0].init.signal.aborted, false, 'the fetch goes on');
+  repository.answer(0, json(documentAt(9)));
+  assert.ok(isFound(await stays, 9, false));
+  assert.ok(isFound(await plain, 9, false));
+  assert.equal(repository.pending.length, 1);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Remembered answers (bam.protocol#260)
+
+test('key history reader: answers a seq past the head from the cache until refetchAfter', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(7)));
+  const source = reader(repository.fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  const withinInterval = [];
+  for (let i = 0; i < 50; i++) {
+    withinInterval.push(await source.lookup(ACCOUNT, 9));
+    time.now += 250;
+  }
+  const requestsWithin = repository.seen.length;
+  time.now += 3 * SECOND;
+  for (let i = 0; i < 50; i++) await source.lookup(ACCOUNT, 9);
+  assert.ok(withinInterval.every((result) => isFound(result, 7, true)));
+  assert.equal(requestsWithin, 1);
+  assert.equal(repository.seen.length, 2);
+});
+
+test('key history reader: never replays a chain that reaches the seq past cacheFor', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(7)), json(documentAt(9)));
+  const source = reader(repository.fetch, time, { cacheFor: 5 * SECOND });
+  await source.lookup(ACCOUNT, 0);
+  time.now += 10 * SECOND;
+  const later = await source.lookup(ACCOUNT, 4);
+  const uncachedRepository = scripted(json(documentAt(9)));
+  const uncached = reader(uncachedRepository.fetch, time, { cacheFor: 0 });
+  await uncached.lookup(ACCOUNT, 0);
+  await uncached.lookup(ACCOUNT, 0);
+  assert.ok(isFound(later, 9, false));
+  assert.equal(repository.seen.length, 2);
+  assert.equal(uncachedRepository.seen.length, 2);
+});
+
+test('key history reader: ends the replay when the clock steps back', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(7)));
+  const source = reader(repository.fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  await source.lookup(ACCOUNT, 9);
+  const beforeStep = repository.seen.length;
+  time.now -= 1;
+  await source.lookup(ACCOUNT, 9);
+  assert.equal([beforeStep, repository.seen.length], [1, 2]);
+});
+
+test('key history reader: replays a refusal until refetchAfter', async () => {
+  const time = clock();
+  const repository = scripted(json(otherAccountDocument()), json(documentAt(9)));
+  const source = reader(repository.fetch, time);
+  const first = await source.lookup(ACCOUNT, 0);
+  const replayed = await source.lookup(ACCOUNT, 0);
+  const requestsWithin = repository.seen.length;
+  time.now += REFETCH_AFTER;
+  const later = await source.lookup(ACCOUNT, 0);
+  assert.equal([first.code, replayed.code], [LookupRefusal.WrongAccount, LookupRefusal.WrongAccount]);
+  assert.equal(requestsWithin, 1);
+  assert.ok(isFound(later, 9, false));
+  assert.equal(repository.seen.length, 2);
+});
+
+test('key history reader: replays an unavailable answer with the cached chain only when it reaches the seq', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(9)), unreachable);
+  const source = reader(repository.fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  const asked = await source.lookup(ACCOUNT, 9);
+  const replayed = await source.lookup(ACCOUNT, 9);
+  const beyond = await source.lookup(ACCOUNT, 10);
+  assert.ok(isFound(asked, 9, true));
+  assert.ok(isFound(replayed, 9, true));
+  assert.equal(beyond.kind, 'unavailable');
+  assert.equal(repository.seen.length, 2);
+});
+
+test('key history reader: asks every time when the intervals are zero', async () => {
+  const time = clock();
+  const chains = scripted(json(documentAt(7)));
+  const noReplay = reader(chains.fetch, time, { refetchAfter: 0 });
+  await noReplay.lookup(ACCOUNT, 0);
+  for (let i = 0; i < 3; i++) await noReplay.lookup(ACCOUNT, 9);
+  const missing = scripted(status(404));
+  const noNegative = reader(missing.fetch, time, { notFoundFor: 0 });
+  for (let i = 0; i < 3; i++) await noNegative.lookup(ACCOUNT, 0);
+  assert.equal([chains.seen.length, missing.seen.length], [4, 3]);
+});
+
+test('key history reader: remembers a 404 for notFoundFor', async () => {
+  const time = clock();
+  const repository = scripted(status(404), json(documentAt(9)));
+  const source = reader(repository.fetch, time);
+  let allMissing = true;
+  for (let i = 0; i < 50; i++) {
+    allMissing &&= (await source.lookup(ACCOUNT, 0)).kind === 'notFound';
+    time.now += SECOND;
+  }
+  const requestsWithin = repository.seen.length;
+  time.now += 10 * SECOND;
+  const created = await source.lookup(ACCOUNT, 0);
+  assert.equal([allMissing, requestsWithin], [true, 1]);
+  assert.ok(isFound(created, 9, false));
+  assert.equal(repository.seen.length, 2);
+});
+
+test('key history reader: keeps the remembered answers bounded', async () => {
+  const repository = scripted(status(404));
+  const source = reader(repository.fetch, clock(), { maximumCachedAccounts: 2 });
+  const accounts = ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64)];
+  for (const account of accounts) await source.lookup(account, 0);
+  const afterThree = repository.seen.length;
+  await source.lookup(accounts[2], 0);
+  const afterNewest = repository.seen.length;
+  await source.lookup(accounts[0], 0);
+  assert.equal([afterThree, afterNewest, repository.seen.length], [3, 3, 4]);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Offline
 
 test('key history reader: a stalled or broken body ends as unavailable, or falls back to the cached chain', async () => {
   const time = clock();
@@ -325,7 +552,7 @@ test('key history reader: a stalled or broken body ends as unavailable, or falls
   const stalled = await reader(scripted(broken(true)).fetch, time, quick).lookup(ACCOUNT, 0);
   const elapsed = Date.now() - started;
   assert.equal(stalled.kind, 'unavailable');
-  assert.ok(stalled.message.includes('300 ms'), stalled.message);
+  assert.ok(stalled.message.includes("didn't answer within 300 ms"), stalled.message);
   assert.ok(elapsed < 5000, `within the fetch timeout (${elapsed} ms)`);
   const reset = await reader(scripted(broken(false)).fetch, time, quick).lookup(ACCOUNT, 0);
   assert.equal(reset.kind, 'unavailable');
@@ -339,41 +566,19 @@ test('key history reader: a stalled or broken body ends as unavailable, or falls
   assert.equal(silent.kind, 'unavailable');
 });
 
-test('key history reader: falls back to the chain cached now, not the one the lookup started with', async () => {
-  const time = clock();
-  const repository = gated();
-  const source = reader(repository.fetch, time);
-  const seed = source.lookup(ACCOUNT, 0);
-  await settle();
-  repository.answer(0, json(documentAt(7)));
-  await seed;
-  time.now += 6 * MINUTE;
-  const failing500 = source.lookup(ACCOUNT, 0);
-  const failingReset = source.lookup(ACCOUNT, 0);
-  const newer = source.lookup(ACCOUNT, 9);
-  await settle();
-  repository.answer(3, json(documentAt(9)));
-  const stored = await newer;
-  repository.answer(1, status(500));
-  repository.answer(2, broken(false));
-  const after500 = await failing500;
-  const afterReset = await failingReset;
-  assert.equal([stored.kind, stored.state.headSeq], ['found', 9]);
-  assert.equal([after500.kind, after500.fromCache, after500.state.headSeq], ['found', true, 9]);
-  assert.equal([afterReset.kind, afterReset.fromCache, afterReset.state.headSeq], ['found', true, 9]);
-});
-
 test('key history reader: fails closed offline with no cache', async () => {
   const offline = await reader(scripted(unreachable).fetch).lookup(ACCOUNT, 0);
   assert.equal(offline.kind, 'unavailable');
   const failing = await reader(scripted(status(503)).fetch).lookup(ACCOUNT, 0);
   assert.equal(failing.kind, 'unavailable');
   assert.ok(failing.message.includes('503'), failing.message);
-  const notModified = await reader(scripted(status(304)).fetch).lookup(ACCOUNT, 0);
-  assert.equal(notModified.kind, 'unavailable', 'a 304 with nothing cached');
+  for (const code of [301, 302, 307, 308]) {
+    const redirected = await reader(scripted(status(code, { location: 'https://elsewhere.example/keys/x' })).fetch).lookup(ACCOUNT, 0);
+    assert.equal(redirected.kind, 'unavailable', String(code));
+  }
 });
 
-test('key history reader: uses a stale cached chain offline only when it reaches the seq', async () => {
+test('key history reader: uses a cached chain offline only when it reaches the seq', async () => {
   const time = clock();
   const source = reader(scripted(json(documentAt(9)), unreachable).fetch, time);
   await source.lookup(ACCOUNT, 0);
@@ -384,19 +589,6 @@ test('key history reader: uses a stale cached chain offline only when it reaches
   assert.equal(beyond.kind, 'unavailable');
 });
 
-test('key history reader: a 404 is not found, but the cached head stays the anchor', async () => {
-  const time = clock();
-  const source = reader(scripted(json(documentAt(9)), status(404), json(forked()), json(documentAt(7))).fetch, time);
-  await source.lookup(ACCOUNT, 0);
-  time.now += 6 * MINUTE;
-  const missing = await source.lookup(ACCOUNT, 0);
-  const fork = await source.lookup(ACCOUNT, 0);
-  const older = await source.lookup(ACCOUNT, 0);
-  assert.equal(missing, { kind: 'notFound' });
-  assert.equal([fork.kind, fork.code], ['refused', LookupRefusal.Rewound]);
-  assert.equal([older.kind, older.state.headSeq], ['found', 9]);
-});
-
 test('key history reader: redirects are not followed', async () => {
   const time = clock();
   const repository = scripted(status(302, { location: 'https://elsewhere.example/keys/' + ACCOUNT }));
@@ -405,12 +597,163 @@ test('key history reader: redirects are not followed', async () => {
   assert.ok(redirected.message.includes('302'), redirected.message);
   assert.equal([repository.seen.length, repository.seen[0].init.redirect], [1, 'manual']);
   // A browser answers redirect: 'manual' with an opaque response of status 0; it falls back the same way.
-  const cached = reader(scripted(json(documentAt(9)), status(307), () => Response.error()).fetch, time);
+  const cachedRepository = scripted(json(documentAt(9)), status(307), () => Response.error());
+  const cached = reader(cachedRepository.fetch, time);
   await cached.lookup(ACCOUNT, 0);
   time.now += 6 * MINUTE;
   assert.equal((await cached.lookup(ACCOUNT, 9)).fromCache, true);
+  time.now += REFETCH_AFTER;
   assert.equal((await cached.lookup(ACCOUNT, 9)).fromCache, true);
+  assert.equal(cachedRepository.seen.length, 3);
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Staleness (bam.protocol#249)
+
+test('key history reader: stops using a stale chain past maximumStaleFor', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(9)), unreachable);
+  const bounded = reader(repository.fetch, time, ONE_HOUR_STALE);
+  const unbounded = reader(scripted(json(documentAt(9)), unreachable).fetch, time, { maximumStaleFor: null });
+  await bounded.lookup(ACCOUNT, 0);
+  await unbounded.lookup(ACCOUNT, 0);
+  time.now += 59 * MINUTE + 50 * SECOND;
+  const withinLimit = await bounded.lookup(ACCOUNT, 9);
+  const requestsBeforeReplay = repository.seen.length;
+  time.now += 11 * SECOND;
+  const replayedPast = await bounded.lookup(ACCOUNT, 9);
+  const replayAsked = repository.seen.length !== requestsBeforeReplay;
+  time.now += REFETCH_AFTER;
+  const fetchedPast = await bounded.lookup(ACCOUNT, 9);
+  time.now += 10 * 24 * HOUR;
+  const noBound = await unbounded.lookup(ACCOUNT, 9);
+  assert.ok(isFound(withinLimit, 9, true));
+  assert.equal(replayedPast.kind, 'unavailable');
+  assert.ok(replayedPast.message.includes('maximumStaleFor'), replayedPast.message);
+  assert.equal(replayAsked, false);
+  assert.equal(fetchedPast.kind, 'unavailable');
+  assert.ok(fetchedPast.message.includes('maximumStaleFor'), fetchedPast.message);
+  assert.ok(isFound(noBound, undefined, true));
+});
+
+test('key history reader: says when a repository last confirmed the chain', async () => {
+  const time = clock();
+  const source = reader(scripted(json(documentAt(7), '"h7"'), status(304), json(documentAt(0)), unreachable).fetch, time);
+  const fetchedAt = (await source.lookup(ACCOUNT, 0)).fetchedAt;
+  time.now += MINUTE;
+  const cacheHit = (await source.lookup(ACCOUNT, 0)).fetchedAt;
+  time.now += 5 * MINUTE;
+  const revalidatedAt = time.now;
+  const revalidated = (await source.lookup(ACCOUNT, 0)).fetchedAt;
+  time.now += 6 * MINUTE;
+  const shorter = (await source.lookup(ACCOUNT, 0)).fetchedAt;
+  time.now += 6 * MINUTE;
+  const fellBack = await source.lookup(ACCOUNT, 0);
+  assert.equal([fetchedAt, cacheHit, revalidated], [START, START, revalidatedAt]);
+  // A shorter chain didn't confirm the cached one, so the time stays.
+  assert.equal(shorter, revalidatedAt);
+  assert.ok(isFound(fellBack, 7, true));
+  assert.equal(fellBack.fetchedAt, revalidatedAt);
+});
+
+test('key history reader: holds an older chain from either source to maximumStaleFor', async () => {
+  const homeTime = clock();
+  let repositoryUp = true;
+  const viaHome = routed((url) => (toHome(url) ? json(documentAt(7)) : repositoryUp ? json(documentAt(9)) : null));
+  const withHome = readerWithHome(viaHome.fetch, homeTime, ONE_HOUR_STALE);
+  await withHome.lookup(ACCOUNT, 0);
+  repositoryUp = false;
+  homeTime.now += 30 * MINUTE;
+  const homeWithin = await withHome.lookup(ACCOUNT, 9);
+  homeTime.now += 31 * MINUTE;
+  const homePast = await withHome.lookup(ACCOUNT, 9);
+
+  const repositoryTime = clock();
+  const repositoryOnly = reader(scripted(json(documentAt(9)), json(documentAt(7))).fetch, repositoryTime, ONE_HOUR_STALE);
+  await repositoryOnly.lookup(ACCOUNT, 0);
+  repositoryTime.now += 30 * MINUTE;
+  const repositoryWithin = await repositoryOnly.lookup(ACCOUNT, 9);
+  repositoryTime.now += 31 * MINUTE;
+  const repositoryPast = await repositoryOnly.lookup(ACCOUNT, 9);
+
+  assert.ok(isFound(homeWithin, 9));
+  assert.equal(homeWithin.fetchedAt, START);
+  assert.equal(homePast.kind, 'unavailable');
+  assert.ok(homePast.message.includes('older chain') && homePast.message.includes('maximumStaleFor'), homePast.message);
+  assert.ok(isFound(repositoryWithin, 9));
+  assert.equal(repositoryWithin.fetchedAt, START);
+  assert.equal(repositoryPast.kind, 'unavailable');
+  assert.ok(repositoryPast.message.includes('older chain'), repositoryPast.message);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The home domain (bam.protocol#249)
+
+test('key history reader: asks the home domain when the repository is down', async () => {
+  const time = clock();
+  const down = routed((url) => (toHome(url) ? json(documentAt(9), '"home9"') : null));
+  const viaHome = await readerWithHome(down.fetch, time).lookup(ACCOUNT, 9);
+  const failing = routed((url) => (toHome(url) ? json(documentAt(9)) : status(503)));
+  const after503 = await readerWithHome(failing.fetch, time).lookup(ACCOUNT, 9);
+  const missing = routed((url) => (toHome(url) ? json(documentAt(9)) : status(404)));
+  const after404 = await readerWithHome(missing.fetch, time).lookup(ACCOUNT, 9);
+  assert.ok(isFound(viaHome, 9, false));
+  assert.equal(viaHome.fetchedAt, time.now);
+  assert.equal(down.seen.map((seen) => seen.url), [BASE + 'keys/' + ACCOUNT, HOME + 'keys/' + ACCOUNT]);
+  assert.equal(down.seen[1].ifNoneMatch, null);
+  assert.ok(isFound(after503, 9));
+  // A 404 is an answer, not an outage.
+  assert.equal(after404.kind, 'notFound');
+  assert.equal(missing.seen.length, 1);
+});
+
+test('key history reader: holds the home domain to the same anchor and checks', async () => {
+  const time = clock();
+  const homeAnswers = [json(forked()), json(documentAt(7)), json(otherAccountDocument()), status(404)];
+  let repositoryUp = true;
+  const repository = routed((url) => (toHome(url) ? homeAnswers.shift() : repositoryUp ? json(documentAt(9)) : null));
+  const source = readerWithHome(repository.fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  repositoryUp = false;
+  time.now += 6 * MINUTE;
+  const fork = await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  const older = await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  const other = await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  const homeMissing = await source.lookup(ACCOUNT, 10);
+  assert.equal(fork.code, LookupRefusal.Rewound);
+  assert.ok(isFound(older, 9, true));
+  assert.equal(other.code, LookupRefusal.WrongAccount);
+  assert.equal(homeMissing.kind, 'unavailable');
+  assert.ok(homeMissing.message.includes('repository') && homeMissing.message.includes('home domain'), homeMissing.message);
+});
+
+test("key history reader: keeps only the repository's ETags", async () => {
+  const time = clock();
+  let calls = 0;
+  const repository = routed((url) => {
+    if (toHome(url)) return json(documentAt(9), '"home9"');
+    calls++;
+    return calls === 1 ? json(documentAt(7), '"p7"') : calls === 2 ? status(503) : json(documentAt(9), '"p9"');
+  });
+  const source = readerWithHome(repository.fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  const viaHome = await source.lookup(ACCOUNT, 9);
+  time.now += 6 * MINUTE;
+  await source.lookup(ACCOUNT, 0);
+  const toRepository = repository.seen.filter((seen) => !toHome(seen.url));
+  const toHomeDomain = repository.seen.filter((seen) => toHome(seen.url));
+  assert.ok(isFound(viaHome, 9));
+  // The home domain was asked while the repository's "p7" chain was cached, and was sent no ETag.
+  assert.equal(toHomeDomain.map((seen) => seen.ifNoneMatch), [null]);
+  assert.equal([toRepository[1].ifNoneMatch, toRepository[2].ifNoneMatch], ['"p7"', null]);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Limits
 
 test('key history reader: refuses a document over the size limit, declared or streamed', async () => {
   const declared = await reader(scripted(json(documentAt(9))).fetch, clock(), { maximumDocumentBytes: 100, maximumCachedBytes: 100 }).lookup(ACCOUNT, 0);
@@ -466,30 +809,4 @@ test('key history reader: evicts the oldest account when the account limit is re
   const evicted = await source.lookup(ACCOUNT, 0);
   assert.equal([kept.kind, kept.fromCache], ['found', true]);
   assert.equal([evicted.kind, evicted.fromCache, evicted.state.headSeq, repository.seen.length], ['found', false, 9, 3]);
-});
-
-test('key history reader: the caller\'s abort propagates as an abort, apart from the reader\'s own timeout', async () => {
-  const time = clock();
-  const repository = gated();
-  const source = reader(repository.fetch, time);
-  const caller = new AbortController();
-  const pending = source.lookup(ACCOUNT, 0, caller.signal);
-  await settle();
-  caller.abort();
-  const error = await assert.rejects(pending);
-  assert.equal(error.name, 'AbortError');
-  assert.equal(repository.pending[0].init.signal.aborted, true, 'the fetch was told to stop');
-  const before = new AbortController();
-  before.abort(new Error('gone'));
-  assert.equal((await assert.rejects(source.lookup(ACCOUNT, 0, before.signal))).message, 'gone');
-  assert.equal(repository.pending.length, 1, 'nothing sent after an abort');
-  // An abort during the body read propagates too, even with a cached chain to fall back to.
-  const cachedSource = reader(scripted(json(documentAt(9)), broken(true)).fetch, time);
-  await cachedSource.lookup(ACCOUNT, 0);
-  time.now += 6 * MINUTE;
-  const during = new AbortController();
-  const reading = cachedSource.lookup(ACCOUNT, 9, during.signal);
-  await settle();
-  during.abort();
-  assert.equal((await assert.rejects(reading)).name, 'AbortError');
 });

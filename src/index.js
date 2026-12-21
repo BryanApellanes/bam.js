@@ -33,4 +33,4 @@ export { AccountKeyChainPush, AccountKeyPushResult } from './account-key-push.js
 export {
   MAXIMUM_DOCUMENT_DEPTH, RepositoryLevel, decodeKeyHistory, encodeKeyHistory, keyHistoryAgrees, projectKeyHistory,
 } from './key-history.js';
-export { KeyHistoryReader, KeyHistoryReaderOptions, LookupRefusal, MAXIMUM_FETCH_TIMEOUT } from './key-history-reader.js';
+export { KeyHistoryReader, KeyHistoryReaderOptions, LookupRefusal, MAXIMUM_FETCH_TIMEOUT, MAXIMUM_REPLAY_INTERVAL } from './key-history-reader.js';
