@@ -238,7 +238,7 @@ export class KeyHistoryReader {
     const now = this.#clock();
     const cached = this.#cache.get(accountId) ?? null;
     // A clock that moved back since the fetch makes the entry stale, not fresh for longer.
-    if (cached && cached.state.headSeq >= minimumHeadSeq && now >= cached.fetchedAt && now - cached.fetchedAt < this.#options.cacheFor) {
+    if (cached && cached.state.headSeq >= minimumHeadSeq && within(now, cached.fetchedAt, this.#options.cacheFor)) {
       return foundIn(cached);
     }
     let shared = this.#inFlight.get(accountId);
@@ -333,7 +333,7 @@ export class KeyHistoryReader {
   #unconfirmed(outcome, message) {
     const stale = this.#options.maximumStaleFor;
     const lookup = outcome.lookup;
-    if (outcome.behind && lookup.kind === 'found' && stale !== null && this.#clock() - lookup.fetchedAt >= stale) {
+    if (outcome.behind && lookup.kind === 'found' && stale !== null && !within(this.#clock(), lookup.fetchedAt, stale)) {
       // Each lookup's fallback then applies the same limit to the chain cached at that moment, and says how old it is.
       return fetched(unavailable(message), true);
     }
@@ -636,8 +636,8 @@ export class KeyHistoryReader {
   // with `message` saying why the cache is answering.
   #confirmedWithin(cached, message, now) {
     const stale = this.#options.maximumStaleFor;
-    if (stale !== null && now - cached.fetchedAt >= stale) {
-      return unavailable(`${message} The cached chain was last confirmed ${now - cached.fetchedAt} ms ago, longer than maximumStaleFor (${stale} ms).`);
+    if (stale !== null && !within(now, cached.fetchedAt, stale)) {
+      return unavailable(`${message} The cached chain was last confirmed ${confirmed(now, cached.fetchedAt)}, not within maximumStaleFor (${stale} ms).`);
     }
     return foundIn(cached);
   }
@@ -699,6 +699,18 @@ function fetched(lookup, behind = false) {
 // Every found result is made here, with its own copy of the envelopes: the cached chain is re-verified from its bytes
 // and anchors the account against rewinding, so nothing handed out may alias it (bam.js#48 review). A result's chain
 // is frozen, and a caller's writes into its envelopes stay in that result.
+// Whether something confirmed at `at` is younger than `limit` at `now`. A time later than `now` means the clock moved back,
+// so the age is unknown and it is within no limit: a cached chain is then neither fresh nor within maximumStaleFor
+// (bam.protocol#280).
+function within(now, at, limit) {
+  return at <= now && now - at < limit;
+}
+
+// When a cached chain was confirmed, for a message: how long ago, or that the clock now reads earlier than that.
+function confirmed(now, at) {
+  return at > now ? "at a time later than the reader's clock now reads (the clock moved back), so its age is unknown" : `${now - at} ms ago`;
+}
+
 function found(chain, state, fromCache, fetchedAt) {
   return { kind: 'found', chain: Object.freeze(chain.map((envelope) => new Uint8Array(envelope))), state, fromCache, fetchedAt };
 }
