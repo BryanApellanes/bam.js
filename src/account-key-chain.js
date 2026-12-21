@@ -914,11 +914,13 @@ export async function verifyAccountKeyChain(given, options) {
 }
 
 /**
- * A copy of a chain's envelopes, each envelope copied too, so verifying or judging it can't be changed under it. An
- * envelope that isn't a Uint8Array, or is over `maximumBytes`, is kept as it is, to be refused rather than copied.
+ * A copy of a chain's envelopes, each envelope copied into a plain Uint8Array of its own, so verifying or judging it
+ * can't be changed under it. (A Node Buffer's slice() is a view, so the copy is made with the constructor.) An envelope
+ * that isn't a Uint8Array, or is over `maximumBytes`, becomes null, which the verifier refuses as EnvelopeTooLarge: the
+ * caller's object is never read again, so a resizable buffer can't shrink under the limit after the check.
  */
 export function snapshot(envelopes, maximumBytes = ACCOUNT_KEY_MAXIMUM_ENVELOPE_BYTES) {
-  return Array.from(envelopes, (encoded) => (encoded instanceof Uint8Array && encoded.length <= maximumBytes ? encoded.slice() : encoded));
+  return Array.from(envelopes, (encoded) => (encoded instanceof Uint8Array && encoded.length <= maximumBytes ? new Uint8Array(encoded) : null));
 }
 
 function place(entry, position, prev, state, level) {
