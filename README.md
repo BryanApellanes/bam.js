@@ -185,9 +185,12 @@ if (result.kind === 'found') {
 What it checks, in order: the document is at most `maximumDocumentBytes` (`TooLarge`), reads as JSON
 under the spec's rules (`Malformed`), names the reader's level and the account asked for
 (`WrongLevel`, `WrongAccount`), its envelopes verify from genesis at that level (`Unverified`), and its
-head and key lines agree with them (`ProjectionDisagrees`). Then it compares the chain with the one it
-already holds for the account. A longer chain replaces it. A shorter one is answered with the one it
-holds. One that differs is `Rewound`, and the one it holds stays.
+head and key lines agree with them (`ProjectionDisagrees`). Then it judges the chain against the one
+it already holds for the account, as a domain judges a pushed chain (`AccountKeyChainPush`, below;
+bam.protocol#273). A longer chain replaces it, and so does a fork that a recovery passkey listed
+before the fork settled. A shorter one is answered with the one it holds. Any other chain that differs
+(a fork nothing settles, or a removed device rewriting history) is `Rewound`, and the one it holds
+stays.
 
 - **Levels.** A reader is for one level, `dev`, `test` or `prod`, and has no default. It refuses
   another level's document, and the verifier refuses a chain whose genesis names another level.
@@ -195,11 +198,29 @@ holds. One that differs is `Rewound`, and the one it holds stays.
   asking again; after that the reader asks with `If-None-Match`. A 404 is `notFound`, but the reader
   keeps the chain it held, so a repository can't make it forget one. The cache holds at most
   `maximumCachedAccounts` accounts and `maximumCachedBytes` of envelopes, and the oldest go first. A
-  restart forgets it.
+  restart forgets it. A found result's `fetchedAt` says when the repository (or the home domain) last
+  confirmed its chain, on the reader's clock.
+- **Asking less.** Lookups for one account share one request while it is in flight. After an answer,
+  the reader answers that account again without asking for `refetchAfter` (15 seconds), even for a
+  seq past the head it was just served, and for `notFoundFor` (1 minute) after a 404, so a caller
+  can't make it fetch once per lookup (bam.protocol#260). The bound is per account: every new account
+  id still costs one fetch, so a host that lets anonymous callers look accounts up should still
+  rate-limit them. Zero turns either off.
 - **Offline.** When the repository can't be reached, takes longer than `fetchTimeout` (10 seconds,
   body included), breaks off, redirects or answers any other status, a cached chain that reaches the
-  seq is used. It can't show a removal made since. With none, the answer is `unavailable`: treat it as
-  unverified, never as valid.
+  seq is used, as long as it was confirmed within `maximumStaleFor` (1 day; `null` for no bound;
+  bam.protocol#249). It can't show a removal made since. Otherwise the answer is `unavailable`: treat
+  it as unverified, never as valid. A repository that serves an older chain than the one held gets the
+  same limit.
+- **The home domain.** Give the reader `homeDomain`, a `RepositoryLevel` at the same level and another
+  address (the account server's copy, such as whoiam.is), and it asks there when the repository is
+  down, under the same checks and against the same cache. Its 404 counts as unavailable, a document
+  from it that doesn't read or is too large counts as it being down (with a warning to `logger`), and
+  its ETags are never kept or sent.
+- **Recovery passkeys.** Give `options.relyingParties` (see below) to read chains with passkey-signed
+  entries, such as a settled fork; without it they are `Unverified`. When the policy changes so a
+  cached chain no longer verifies, the reader cuts it back to the entries that still do and warns.
+- **Warnings** go to `logger.warn(message)`, `console.warn` by default.
 - **Redirects are not followed**, and the reader sends no cookies and no referrer.
 - **In a browser,** the key repository must answer cross-origin reads: `Access-Control-Allow-Origin`
   for your page's origin (or `*`), `Access-Control-Allow-Headers: If-None-Match`, and
@@ -208,6 +229,7 @@ holds. One that differs is `Rewound`, and the one it holds stays.
   `unavailable`. Without the ETag header exposed, every revalidation fetches the whole document again.
   (bam.protocol#256 adds these headers to the spec and the repository.)
 - **Aborting.** `lookup(accountId, seq, signal)` rejects with the signal's reason when you abort.
+  A fetch other lookups share goes on for them; it stops when every lookup waiting on it has aborted.
   The reader's own timeout is not an abort; it gives `unavailable` or the cached chain.
 
 To see it work, `node examples/key-history-demo.mjs` serves the vector documents from a loopback
@@ -233,7 +255,7 @@ const result = await verifyAccountKeyChain(envelopes, { level: 'dev', relyingPar
 
 Without `relyingParties` (or with `RelyingPartyPolicy.NONE`), every passkey-signed entry is refused
 as `RpIdNotAllowed`. A policy for another level than the verifier's throws. The key history reader
-verifies without a policy for now, as the C# reader does.
+takes one as `options.relyingParties`, and verifies without one by default.
 
 The assertion is held to the one form the C# verifier reads: its clientDataJSON must be strict JSON
 with no repeated member, no integer longer than 380 characters and at most 64 nested containers.
