@@ -131,3 +131,15 @@ test("push: a held-branch settle by a passkey re-listed after the fork isn't the
   const result = await verifier.judge(held.envelopes, pushed.envelopes);
   assert.equal([result.result, result.forkSeq], ['Settled', 4]);
 });
+
+test('push: judges the bytes it was given, whatever the caller changes while it awaits', async () => {
+  const pair = PUSH.pairs.find((item) => item.expect.result === 'Settled');
+  const accepted = chain(pair.acceptedBase64);
+  const pushed = chain(pair.pushedBase64);
+  const judging = judge().judge(accepted, pushed);
+  // Change both chains as soon as the judge yields: blank every envelope, and swap the arrays' contents.
+  for (const envelope of [...accepted, ...pushed]) envelope.fill(0);
+  pushed.length = 0;
+  accepted.length = 0;
+  assert.equal(actual(await judging), expected(pair.expect));
+});

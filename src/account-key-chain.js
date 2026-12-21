@@ -849,12 +849,14 @@ export function accountKeyChainOptions(options) {
  * the {@link AccountKeyState} at the head, or { verified: false, code, seq, message } for the first entry that breaks a
  * rule (seq -1 when the chain as a whole was refused). Bad input never rejects; bad options throw.
  */
-export async function verifyAccountKeyChain(envelopes, options) {
+export async function verifyAccountKeyChain(given, options) {
   const limits = accountKeyChainOptions(options);
-  if (!Array.isArray(envelopes) || envelopes.length === 0) return refuse(AccountKeyRefusal.EmptyChain, -1, 'The chain has no entries.');
-  if (envelopes.length > limits.maximumEntries) {
-    return refuse(AccountKeyRefusal.TooManyEntries, -1, `The chain has ${envelopes.length} entries; at most ${limits.maximumEntries} are allowed.`);
+  if (!Array.isArray(given) || given.length === 0) return refuse(AccountKeyRefusal.EmptyChain, -1, 'The chain has no entries.');
+  if (given.length > limits.maximumEntries) {
+    return refuse(AccountKeyRefusal.TooManyEntries, -1, `The chain has ${given.length} entries; at most ${limits.maximumEntries} are allowed.`);
   }
+  // The verdict is about these bytes, whatever the caller does to its array or envelopes while this awaits.
+  const envelopes = snapshot(given, limits.maximumEnvelopeBytes);
   let state = null;
   let prev = '';
   for (let position = 0; position < envelopes.length; position++) {
@@ -909,6 +911,14 @@ export async function verifyAccountKeyChain(envelopes, options) {
     state[INTERNAL].recorded(prev);
   }
   return { verified: true, state };
+}
+
+/**
+ * A copy of a chain's envelopes, each envelope copied too, so verifying or judging it can't be changed under it. An
+ * envelope that isn't a Uint8Array, or is over `maximumBytes`, is kept as it is, to be refused rather than copied.
+ */
+export function snapshot(envelopes, maximumBytes = ACCOUNT_KEY_MAXIMUM_ENVELOPE_BYTES) {
+  return Array.from(envelopes, (encoded) => (encoded instanceof Uint8Array && encoded.length <= maximumBytes ? encoded.slice() : encoded));
 }
 
 function place(entry, position, prev, state, level) {

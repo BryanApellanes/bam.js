@@ -230,3 +230,12 @@ test('account key chain: add-recovery checks its COSE_Key', async () => {
     assert.equal(assert.throws(() => encodeAccountKeyEntry(withKey(coseKey)), toHex(coseKey)) instanceof AccountKeyCodecError, true);
   }
 });
+
+test('account key chain: verifies the bytes it was given, whatever the caller changes while it awaits', async () => {
+  const envelopes = chain();
+  const verifying = verifyAccountKeyChain(envelopes, { level: 'dev' });
+  for (const envelope of envelopes) envelope.fill(0);
+  envelopes.length = 1;
+  const result = await verifying;
+  assert.equal([result.verified, result.state?.headHash], [true, vectors.state.headHash], result.message);
+});
