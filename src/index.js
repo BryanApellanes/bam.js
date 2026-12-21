@@ -26,6 +26,10 @@ export {
   encodeAccountKeyEnvelope, envelopeHash, verifyAccountKeyChain, wholeNumber,
 } from './account-key-chain.js';
 export {
+  RelyingPartyPolicy, TYPE_CREATE, TYPE_GET, challengeFor, isSupportedRecoveryKey, readAssertionAuthenticatorData, readClientData,
+  recoveryPublicKey, rpTag,
+} from './webauthn.js';
+export {
   MAXIMUM_DOCUMENT_DEPTH, RepositoryLevel, decodeKeyHistory, encodeKeyHistory, keyHistoryAgrees, projectKeyHistory,
 } from './key-history.js';
 export { KeyHistoryReader, KeyHistoryReaderOptions, LookupRefusal, MAXIMUM_FETCH_TIMEOUT } from './key-history-reader.js';

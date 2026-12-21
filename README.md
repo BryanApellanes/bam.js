@@ -215,8 +215,32 @@ stand-in repository, looks the vector account up with a `dev` reader, and prints
 
 `verifyAccountKeyChain(envelopes, { level })` verifies a chain you already have, and
 `decodeKeyHistory`, `projectKeyHistory` and `keyHistoryAgrees` are the reader's steps on their own.
-Entries signed by a recovery passkey, and `reset-devices`, are refused as `NotYetSupported` until
-bam.protocol#103 part C defines their rules. The C# verifier does the same.
+
+### Recovery passkeys
+
+A recovery passkey listed on the chain may sign `remove-device`, `mark-compromised` and `settle` (the
+entry that decides a fork, bam.protocol#252). Its signature is a WebAuthn assertion, and the verifier
+only accepts one for a relying party you name, from one of that party's origins:
+
+```js
+import { RelyingPartyPolicy, verifyAccountKeyChain } from 'bam.js';
+
+const relyingParties = RelyingPartyPolicy.forLevel('dev', [
+  { rpId: 'whoiam.is', origins: ['https://dev.whoiam.is'] },
+]);
+const result = await verifyAccountKeyChain(envelopes, { level: 'dev', relyingParties });
+```
+
+Without `relyingParties` (or with `RelyingPartyPolicy.NONE`), every passkey-signed entry is refused
+as `RpIdNotAllowed`. A policy for another level than the verifier's throws. The key history reader
+verifies without a policy for now, as the C# reader does.
+
+The assertion is held to the one form the C# verifier reads: its clientDataJSON must be strict JSON
+with no repeated member, no integer longer than 380 characters and at most 64 nested containers.
+`add-recovery` lists only ES256 keys on P-256, and a Software device key can't add or remove one.
+
+Not here yet: the delayed entries, a passkey's `add-device` and `reset-devices` (bam.protocol#253).
+They are refused as `NotYetSupported`, as the C# verifier refuses them.
 
 ## Tests
 

@@ -58,6 +58,28 @@ export function coseKeyProblem(encoded) {
   return null;
 }
 
+/**
+ * The x and y coordinates of a COSE_Key that coseKeyProblem accepts and that names ES256 (so EC2 on P-256), or null.
+ * Whether the point is on the curve is the caller's question.
+ */
+export function es256Coordinates(encoded) {
+  if (!(encoded instanceof Uint8Array) || coseKeyProblem(encoded) !== null) return null;
+  const entries = readItem({ bytes: encoded, position: 0 }, 0).entries;
+  const integer = (label) => entries.find(([key]) => key.type === 'integer' && key.value === BigInt(label))?.[1];
+  if (integer(3).value !== -7n) return null;
+  return { x: integer(-2).value, y: integer(-3).value };
+}
+
+/**
+ * Where the one CBOR data item starting at `start` ends, read as coseKeyProblem reads one (definite lengths, no repeated
+ * map key, and the rest). Throws when the bytes there aren't one well-formed item.
+ */
+export function cborItemEnd(bytes, start) {
+  const cursor = { bytes, position: start };
+  readItem(cursor, 0);
+  return cursor.position;
+}
+
 // One CBOR data item, as bam.encryption's CborReader reads it: definite lengths only, map keys integers or text and
 // never repeated, integers within a signed 64-bit value, text strict UTF-8, tags read through.
 function readItem(cursor, depth) {
