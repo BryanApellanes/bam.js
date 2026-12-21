@@ -11,7 +11,7 @@ import {
 import { assert, test } from './support/harness.js';
 import { PASSKEYS, POLICY, PasskeyChain, RecoveryPasskey, vectorKey } from './support/passkey.js';
 import {
-  ACCOUNT, HOME, MINUTE, SECOND, START, bytes, clock, devLevel, documentAt, gate, json, reader, readerWithHome, routed, scripted, status,
+  ACCOUNT, HOME, MINUTE, SECOND, START, bytes, forked, clock, devLevel, documentAt, gate, json, reader, readerWithHome, routed, scripted, status,
   toHome, unreachable, warnings, within,
 } from './support/repository.js';
 
@@ -55,13 +55,20 @@ const branches = await (async () => {
   return { account: PASSKEYS.accountId, ...documents };
 })();
 
-/** A relying-party policy that can be switched off, as a host's changed configuration would. */
+/**
+ * A relying-party policy that can be switched off, as a host's changed configuration would. `answers` queues what its
+ * next RP id checks say, one per check, before it goes back to `on`: a policy that answers differently from one call to
+ * the next.
+ */
 function switchedPolicy(inner) {
   const switched = Object.create(inner, {
     on: { value: true, writable: true },
+    answers: { value: [], writable: true },
+    allowing: { value: true, writable: true },
     level: { get: () => inner.level },
-    allowsRpId: { value: (rpId) => switched.on && inner.allowsRpId(rpId) },
-    allowsOrigin: { value: (rpId, origin) => switched.on && inner.allowsOrigin(rpId, origin) },
+    // The origin check follows the RP id check made just before it, for the same entry.
+    allowsRpId: { value: (rpId) => (switched.allowing = switched.answers.length > 0 ? switched.answers.shift() : switched.on) && inner.allowsRpId(rpId) },
+    allowsOrigin: { value: (rpId, origin) => switched.allowing && inner.allowsOrigin(rpId, origin) },
   });
   return switched;
 }
@@ -217,21 +224,32 @@ test('key history reader push: judges again when the cached entry changed while 
 // (bam.py#28 review)
 
 test('key history reader push: verifies the fetched chain alone when nothing of the cached one verifies', async () => {
-  // A relying-party policy can't refuse genesis (a device key signs it), so the cached chain is made to fail at genesis
-  // by changing its first envelope's bytes: a found result's chain is the cached array, sharing its envelopes.
+  // Nothing of a cached chain fails to verify when its policy stays the same: the entries before the first refused one
+  // verified a moment ago. A policy that answers differently from one call to the next reaches it. The cached chain
+  // carries passkey-signed entries at seqs 4 and 5; its check allows the first and refuses the second, so it is refused
+  // at seq 5, and then the cut back to seqs 0 to 4 is refused at seq 4. Genesis is signed by a device key, which no
+  // policy can refuse, and a result's envelopes are copies, so this is the way left to drop the anchor.
+  const passkey = await RecoveryPasskey.create();
+  const deviceQ = await vectorKey('account passkey device q');
+  const deviceW = await vectorKey('account passkey device w');
+  const retire = (key) => ({ op: 'remove-device', fingerprint: key.fingerprint, reason: 'retired', compromisedSince: null });
+  const chain = await new PasskeyChain().byPasskey(passkey, retire(deviceQ));
+  await chain.byPasskey(passkey, retire(deviceW));
   const seen = warnings();
+  const policy = switchedPolicy(POLICY);
   const time = clock();
-  const repository = scripted(json(documentAt(9), '"a"'), status(304), unreachable);
-  const source = reader(repository.fetch, time, {}, { logger: seen.logger });
-  const first = await source.lookup(ACCOUNT, 0);
-  first.chain[0].fill(0);
+  const repository = scripted(json(await documentOf(chain.envelopes), '"a"'), status(304), unreachable);
+  const source = reader(repository.fetch, time, { relyingParties: policy }, { logger: seen.logger });
+  assert.ok(isFound(await source.lookup(branches.account, 0), 5));
+  policy.on = false;
+  policy.answers = [true];
   time.now += 6 * MINUTE;
-  const revalidated = await source.lookup(ACCOUNT, 0);
+  const revalidated = await source.lookup(branches.account, 0);
   time.now += 6 * MINUTE;
-  const offline = await source.lookup(ACCOUNT, 0);
+  const offline = await source.lookup(branches.account, 0);
   assert.ok(isRefused(revalidated, LookupRefusal.Unverified), show(revalidated));
   assert.equal(seen.messages.length, 1, JSON.stringify(seen.messages));
-  assert.ok(seen.messages[0].includes('no part of it does'), seen.messages[0]);
+  assert.ok(seen.messages[0].includes('seq 5') && seen.messages[0].includes('no part of it does'), seen.messages[0]);
   assert.equal(offline.kind, 'unavailable', 'the dropped chain is no longer cached');
   assert.equal(repository.seen.length, 3);
 });
@@ -445,4 +463,127 @@ test("key history reader push: treats a home document that doesn't read as the h
   assert.ok(isRefused(fromRepository, LookupRefusal.Malformed), show(fromRepository));
   assert.equal(seen.messages.length, 2, JSON.stringify(seen.messages));
   assert.ok(seen.messages.every((message) => message.includes(HOME_HOST)), JSON.stringify(seen.messages));
+});
+
+test('key history reader push: never asks the home domain for a shared fetch every waiter abandoned', async () => {
+  // The only waiter aborts a few microtasks after the repository's 503, at each point up to and past where the home
+  // fetch starts: once it has aborted, no home request goes out with a live signal.
+  for (let hops = 0; hops <= 12; hops++) {
+    const caller = new AbortController();
+    let liveAfterAbort = false;
+    const repository = routed((url, init) => {
+      if (toHome(url)) {
+        liveAfterAbort ||= caller.signal.aborted && !init.signal.aborted;
+        return json(documentAt(9));
+      }
+      let left = hops;
+      const tick = () => (left-- > 0 ? queueMicrotask(tick) : caller.abort());
+      queueMicrotask(tick);
+      return status(503);
+    });
+    const looking = readerWithHome(repository.fetch).lookup(ACCOUNT, 0, caller.signal);
+    assert.equal((await assert.rejects(looking)).name, 'AbortError', `after ${hops} hops`);
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(liveAfterAbort, false, `after ${hops} hops the home domain was asked after the abort`);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Copies: nothing a lookup hands out aliases the cached anchor (bam.js#48 review)
+
+test('key history reader push: a write into a returned envelope does not strip the rewind anchor', async () => {
+  const time = clock();
+  const source = reader(scripted(json(documentAt(9)), json(forked())).fetch, time);
+  const first = await source.lookup(ACCOUNT, 0);
+  first.chain[0][0] ^= 0xff;
+  time.now += 6 * MINUTE;
+  const fork = await source.lookup(ACCOUNT, 0);
+  assert.ok(isRefused(fork, LookupRefusal.Rewound), show(fork));
+});
+
+test('key history reader push: every found result carries copies of its own', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(9), '"h9"'), status(304), json(documentAt(7)), json(forked()));
+  const source = reader(repository.fetch, time);
+  const spoil = (result) => {
+    assert.ok(Object.isFrozen(result.chain), 'the chain is frozen');
+    for (const envelope of result.chain) envelope.fill(0);
+  };
+  const fetched = await source.lookup(ACCOUNT, 0);
+  const pristine = fetched.chain.map((envelope) => toHex(envelope));
+  spoil(fetched);
+  const hit = await source.lookup(ACCOUNT, 0);
+  assert.equal(hit.chain.map((envelope) => toHex(envelope)), pristine, 'a cache hit');
+  spoil(hit);
+  time.now += 6 * MINUTE;
+  const notModified = await source.lookup(ACCOUNT, 0);
+  assert.ok(isFound(notModified, 9) && notModified.fromCache, show(notModified));
+  assert.equal(notModified.chain.map((envelope) => toHex(envelope)), pristine, 'a 304');
+  spoil(notModified);
+  time.now += 6 * MINUTE;
+  const behind = await source.lookup(ACCOUNT, 9);
+  assert.ok(isFound(behind, 9) && behind.fromCache, show(behind));
+  assert.equal(behind.chain.map((envelope) => toHex(envelope)), pristine, 'a Behind answer');
+  spoil(behind);
+  const replayed = await source.lookup(ACCOUNT, 9);
+  assert.equal(replayed.chain.map((envelope) => toHex(envelope)), pristine, 'a Behind replay');
+  spoil(replayed);
+  time.now += 6 * MINUTE;
+  const fork = await source.lookup(ACCOUNT, 0);
+  assert.ok(isRefused(fork, LookupRefusal.Rewound), show(fork));
+  assert.equal(repository.seen.length, 4);
+});
+
+test('key history reader push: a cut-back chain is handed out as copies too', async () => {
+  const policy = switchedPolicy(POLICY);
+  const time = clock();
+  const repository = scripted(json(branches.settled), json(branches.held), unreachable);
+  const source = reader(repository.fetch, time, { relyingParties: policy }, { logger: warnings().logger });
+  await source.lookup(branches.account, 0);
+  policy.on = false;
+  time.now += 6 * MINUTE;
+  assert.ok(isRefused(await source.lookup(branches.account, 0), LookupRefusal.Rewound));
+  time.now += new KeyHistoryReaderOptions().refetchAfter;
+  const cut = await source.lookup(branches.account, 4);
+  assert.ok(isFound(cut, 4) && cut.fromCache, show(cut));
+  const pristine = cut.chain.map((envelope) => toHex(envelope));
+  for (const envelope of cut.chain) envelope.fill(0);
+  const again = await source.lookup(branches.account, 4);
+  assert.equal(again.chain.map((envelope) => toHex(envelope)), pristine);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Replays past the head (bam.protocol#279): nothing answered from the cache is older than maximumStaleFor
+
+test('key history reader push: a seq past the head replayed after a Behind answer is held to maximumStaleFor', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(9)), json(documentAt(7)));
+  const source = reader(repository.fetch, time, { maximumStaleFor: 60 * MINUTE });
+  await source.lookup(ACCOUNT, 9);
+  time.now += 3590 * SECOND;
+  const behind = await source.lookup(ACCOUNT, 9);
+  time.now += 12 * SECOND;
+  const pastHead = await source.lookup(ACCOUNT, 10);
+  assert.ok(isFound(behind, 9), show(behind));
+  assert.equal(pastHead.kind, 'unavailable', show(pastHead));
+  assert.ok(pastHead.message.includes('maximumStaleFor'), pastHead.message);
+  assert.equal(repository.seen.length, 2, 'the replay answered without asking');
+});
+
+test('key history reader push: a seq past the head replayed after a found answer is held to maximumStaleFor', async () => {
+  // A fetch that took longer than the bound: its chain was confirmed when the fetch started, so a replay just after it
+  // answers a chain older than maximumStaleFor.
+  const time = clock();
+  const slow = () => {
+    time.now += 6 * SECOND;
+    return json(documentAt(7))();
+  };
+  const repository = scripted(slow);
+  const source = reader(repository.fetch, time, { cacheFor: 5 * SECOND, maximumStaleFor: 5 * SECOND, fetchTimeout: 10 * SECOND });
+  const first = await source.lookup(ACCOUNT, 7);
+  const pastHead = await source.lookup(ACCOUNT, 9);
+  assert.ok(isFound(first, 7, START), show(first));
+  assert.equal(pastHead.kind, 'unavailable', show(pastHead));
+  assert.ok(pastHead.message.includes('maximumStaleFor'), pastHead.message);
+  assert.equal(repository.seen.length, 1, 'the replay answered without asking');
 });

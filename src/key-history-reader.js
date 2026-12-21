@@ -343,6 +343,8 @@ export class KeyHistoryReader {
   // Asks one source once. `revalidate` is the cached entry whose ETag goes in If-None-Match, or null to send none;
   // only the repository's ETags are kept, so the home domain is never sent one and its own isn't stored.
   async #fetchFrom(source, accountId, address, revalidate, signal) {
+    // A shared fetch every waiter has abandoned asks nothing more: not the home domain after the repository failed.
+    signal.throwIfAborted();
     const fromRepository = source === this.#level;
     const who = fromRepository ? 'The repository' : 'The home domain';
     const now = this.#clock();
@@ -368,7 +370,8 @@ export class KeyHistoryReader {
 
   // Answers without asking when the repository was asked about this account within the last refetchAfter (notFoundFor
   // after a 404). After a chain, only a lookup for a seq past the cached head is replayed, with the cached chain (which
-  // has no entry at that seq, so nothing verifies against it). A cached chain that reaches the seq only gets here once
+  // has no entry at that seq, so nothing verifies against it), and only while it was confirmed within maximumStaleFor
+  // (bam.protocol#279). A cached chain that reaches the seq only gets here once
   // it is older than cacheFor, and then the lookup asks, so the replay never stretches cacheFor (bam.protocol#261).
   // After a chain judged Behind (a lagging source), a lookup the cached chain reaches is answered from it as
   // #unconfirmed would, without asking again, so a lagging repository costs one request per interval rather than one
@@ -382,7 +385,11 @@ export class KeyHistoryReader {
     const interval = asked.miss?.kind === 'notFound' ? this.#options.notFoundFor : this.#options.refetchAfter;
     if (age < 0 || age >= interval) return null;
     if (asked.miss === null) {
-      if (cached !== null && cached.state.headSeq < minimumHeadSeq) return foundIn(cached);
+      if (cached !== null && cached.state.headSeq < minimumHeadSeq) {
+        // Nothing answered from the cache is older than maximumStaleFor (bam.protocol#279), a seq past the head included.
+        if (asked.behind) return this.#confirmedWithin(cached, `An older chain than the one held was served ${age} ms ago.`, now);
+        return this.#confirmedWithin(cached, `The repository was asked about the account ${age} ms ago.`, now);
+      }
       if (asked.behind) return this.#usable(cached, minimumHeadSeq, `An older chain than the one held was served ${age} ms ago.`, now);
       return null;
     }
@@ -498,7 +505,7 @@ export class KeyHistoryReader {
     if (!keyHistoryAgrees(document, await projectKeyHistory(document.envelopes, state))) {
       return refused(LookupRefusal.ProjectionDisagrees, "The document's head or key lines disagree with its envelopes.");
     }
-    return found(Object.freeze([...document.envelopes]), state, false, null);
+    return found(document.envelopes, state, false, null);
   }
 
   // Step 8: decides what a verified chain does to the cache, by the push judge against the entry cached now rather than
@@ -622,6 +629,12 @@ export class KeyHistoryReader {
   // the home domain confirmed it within maximumStaleFor; otherwise the lookup is unavailable, with `message` saying why.
   #usable(cached, minimumHeadSeq, message, now) {
     if (cached === null || cached.state.headSeq < minimumHeadSeq) return unavailable(message);
+    return this.#confirmedWithin(cached, message, now);
+  }
+
+  // The cached chain, when the repository or the home domain confirmed it within maximumStaleFor; otherwise unavailable,
+  // with `message` saying why the cache is answering.
+  #confirmedWithin(cached, message, now) {
     const stale = this.#options.maximumStaleFor;
     if (stale !== null && now - cached.fetchedAt >= stale) {
       return unavailable(`${message} The cached chain was last confirmed ${now - cached.fetchedAt} ms ago, longer than maximumStaleFor (${stale} ms).`);
@@ -683,8 +696,11 @@ function fetched(lookup, behind = false) {
   return { lookup, behind };
 }
 
+// Every found result is made here, with its own copy of the envelopes: the cached chain is re-verified from its bytes
+// and anchors the account against rewinding, so nothing handed out may alias it (bam.js#48 review). A result's chain
+// is frozen, and a caller's writes into its envelopes stay in that result.
 function found(chain, state, fromCache, fetchedAt) {
-  return { kind: 'found', chain, state, fromCache, fetchedAt };
+  return { kind: 'found', chain: Object.freeze(chain.map((envelope) => new Uint8Array(envelope))), state, fromCache, fetchedAt };
 }
 
 function foundIn(cached) {

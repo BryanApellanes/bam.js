@@ -200,6 +200,9 @@ stays.
   `maximumCachedAccounts` accounts and `maximumCachedBytes` of envelopes, and the oldest go first. A
   restart forgets it. A found result's `fetchedAt` says when the repository (or the home domain) last
   confirmed its chain, on the reader's clock.
+  Each found result carries its own frozen copy of the envelopes, so writing into one can't change
+  the chain the reader holds. Nothing answered from the cache is older than `maximumStaleFor`, a
+  replayed answer for a seq past the head included.
 - **Asking less.** Lookups for one account share one request while it is in flight. After an answer,
   the reader answers that account again without asking for `refetchAfter` (15 seconds), even for a
   seq past the head it was just served, and for `notFoundFor` (1 minute) after a 404, so a caller
