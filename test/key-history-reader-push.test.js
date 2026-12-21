@@ -4,6 +4,7 @@
 // sent the repository's ETag (bam.protocol#267), and a home document that doesn't read counts as the home domain being
 // down (bam.protocol#268).
 import {
+  AccountKeyChainPush,
   KeyHistoryReader, KeyHistoryReaderOptions, LookupRefusal, RelyingPartyPolicy, encodeKeyHistory, envelopeHash, projectKeyHistory, toHex, utf8,
   verifyAccountKeyChain,
 } from '../src/index.js';
@@ -153,13 +154,14 @@ test('key history reader push: refuses a cached chain that stopped verifying whe
 /** A reader whose judge, once `holding` is set, waits at a gate the test opens. */
 function heldReader(fetch, time, options = {}) {
   const held = { holding: false, gate: gate() };
-  class Held extends KeyHistoryReader {
-    async judgePush(accepted, pushed) {
+  const real = new AccountKeyChainPush({ level: 'dev', maximumEntries: 1024, relyingParties: options.relyingParties });
+  const push = {
+    async judge(accepted, pushed) {
       if (held.holding) await held.gate.wait();
-      return super.judgePush(accepted, pushed);
-    }
-  }
-  held.source = new Held({ level: devLevel(), options, fetch, clock: time.read });
+      return real.judge(accepted, pushed);
+    },
+  };
+  held.source = new KeyHistoryReader({ level: devLevel(), options, fetch, clock: time.read, push });
   return held;
 }
 

@@ -129,14 +129,16 @@ export class KeyHistoryReaderOptions {
 /**
  * Looks up accounts' key chains in one level's repository.
  *
- * `new KeyHistoryReader({ level, options, fetch, clock, homeDomain, logger })`: `level` is a {@link RepositoryLevel},
+ * `new KeyHistoryReader({ level, options, fetch, clock, homeDomain, logger, push })`: `level` is a {@link RepositoryLevel},
  * `options` a {@link KeyHistoryReaderOptions} or the plain object to make one from, `fetch` the function to fetch with
  * (the global fetch by default) and `clock` a function giving the time in milliseconds (Date.now by default).
  * `homeDomain` is the account server's copy (the home domain, whoiam.is), a RepositoryLevel at the same level and
  * another address, serving documents at `keys/{accountId}` like the repository; it is asked only when the repository
  * can't be reached, times out or answers with an error. `logger` is an object with `warn(message)` that gets the
- * warnings below; console.warn by default. A level, home domain, logger or options that can't be used, or a
- * relying-party policy for another level, throw a TypeError.
+ * warnings below; console.warn by default. `push` judges a fetched chain against the cached one, an object with
+ * `judge(accepted, pushed)` like {@link AccountKeyChainPush}; by default one with this reader's level, maximumEntries and
+ * relyingParties. Pass another only to observe or stall the judgement (tests do), never to judge differently. A level,
+ * home domain, logger, push or options that can't be used, or a relying-party policy for another level, throw a TypeError.
  *
  * A lookup that needs seq n (a certificate's chainRef) uses the cached chain when it reaches n and is younger than
  * cacheFor; otherwise it asks the repository with the cached ETag. When the repository can't be reached, times out,
@@ -179,13 +181,14 @@ export class KeyHistoryReader {
   #inFlight = new Map();
   #asked = new Map();
 
-  constructor({ level, options = {}, fetch: fetchFunction, clock, homeDomain = null, logger } = {}) {
+  constructor({ level, options = {}, fetch: fetchFunction, clock, homeDomain = null, logger, push } = {}) {
     const limits = options instanceof KeyHistoryReaderOptions ? options : new KeyHistoryReaderOptions(options);
     const problem = (isLevel(level) ? level.problem() : 'level is a RepositoryLevel.')
       ?? homeProblem(level, homeDomain)
       ?? limits.problem()
       ?? policyProblem(level, limits.relyingParties)
-      ?? (logger === undefined || typeof logger?.warn === 'function' ? null : 'logger must have a warn(message) function.');
+      ?? (logger === undefined || typeof logger?.warn === 'function' ? null : 'logger must have a warn(message) function.')
+      ?? (push === undefined || typeof push?.judge === 'function' ? null : 'push must have a judge(accepted, pushed) function.');
     if (problem) throw new TypeError(problem);
     this.#level = level;
     this.#homeDomain = homeDomain;
@@ -196,7 +199,7 @@ export class KeyHistoryReader {
     this.#verifierOptions = Object.freeze({
       level: level.level, maximumEntries: limits.maximumEntries, relyingParties: limits.relyingParties ?? RelyingPartyPolicy.NONE,
     });
-    this.#push = new AccountKeyChainPush(this.#verifierOptions);
+    this.#push = push ?? new AccountKeyChainPush(this.#verifierOptions);
   }
 
   /** The level this reader trusts. */
@@ -246,15 +249,6 @@ export class KeyHistoryReader {
     }
     const outcome = await this.#join(shared, signal);
     return outcome.kind === 'unavailable' ? this.#fallback(accountId, minimumHeadSeq, outcome.message) : outcome;
-  }
-
-  /**
-   * Judges a fetched chain against the cached one: {@link AccountKeyChainPush#judge} with this reader's verifier
-   * options. A subclass may wrap it (the tests hold it open to show other lookups go on meanwhile), but must resolve to
-   * what it resolves to.
-   */
-  judgePush(accepted, pushed) {
-    return this.#push.judge(accepted, pushed);
   }
 
   // Starts the one fetch the lookups for an account share. When it ends, its answer is remembered and the in-flight
@@ -600,7 +594,7 @@ export class KeyHistoryReader {
   // and the cache is left as it is. Anything else the judge throws is passed on.
   async #judgeOrUndecided(anchor, result) {
     try {
-      return await this.judgePush(anchor.chain, result.chain);
+      return await this.#push.judge(anchor.chain, result.chain);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       return { result: UNDECIDED, message: `The cached chain verified and then didn't, so the fetched chain couldn't be judged: ${error.message}` };

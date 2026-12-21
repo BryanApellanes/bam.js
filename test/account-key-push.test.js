@@ -5,7 +5,7 @@ import { AccountKeyChainPush, AccountKeyPushResult, b64Decode, envelopeHash } fr
 import { assert, test } from './support/harness.js';
 import { PASSKEYS, POLICY, PUSH, PasskeyChain, RecoveryPasskey, policyOf, vectorKey } from './support/passkey.js';
 
-const PAIRS = 25;
+const PAIRS = 27;
 const judge = () => new AccountKeyChainPush({ level: PUSH.relyingPartyPolicy.level, relyingParties: policyOf(PUSH) });
 const chain = (envelopes) => envelopes.map(b64Decode);
 const retire = (key) => ({ op: 'remove-device', fingerprint: key.fingerprint, reason: 'retired', compromisedSince: null });

@@ -4,6 +4,7 @@
 // (bam.protocol#249, bam.js#39). How the reader judges fetched chains (bam.protocol#273, bam.js#47) is in
 // key-history-reader-push.test.js. The repository is a scripted fetch.
 import {
+  AccountKeyChainPush,
   KeyHistoryReader, KeyHistoryReaderOptions, LookupRefusal, MAXIMUM_FETCH_TIMEOUT, MAXIMUM_REPLAY_INTERVAL, RepositoryLevel,
   b64Decode, decodeKeyHistory, encodeKeyHistory, keyHistoryAgrees, projectKeyHistory, utf8, verifyAccountKeyChain,
 } from '../src/index.js';
@@ -352,18 +353,19 @@ test('key history reader: each lookup falls back for its own seq when a shared f
 
 test('key history reader: an unexpected failure reaches every lookup sharing the fetch, and the next lookup asks again', async () => {
   let failing = true;
-  class Breaking extends KeyHistoryReader {
-    async judgePush(accepted, pushed) {
+  const real = new AccountKeyChainPush({ level: 'dev', maximumEntries: 1024 });
+  const push = {
+    async judge(accepted, pushed) {
       if (failing) {
         failing = false;
         throw new Error('the judge broke');
       }
-      return super.judgePush(accepted, pushed);
-    }
-  }
+      return real.judge(accepted, pushed);
+    },
+  };
   const time = clock();
   const repository = scripted(json(documentAt(7)), json(documentAt(9)));
-  const source = new Breaking({ level: devLevel(), fetch: repository.fetch, clock: time.read });
+  const source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, push });
   await source.lookup(ACCOUNT, 0);
   time.now += 6 * MINUTE;
   const first = source.lookup(ACCOUNT, 0);

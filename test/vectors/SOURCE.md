@@ -1,7 +1,7 @@
 # Where these files come from
 
 Copied from `spec/vectors` in https://github.com/BryanApellanes/bam.protocol at commit
-`b7c76f10e2e782db9758b11ecf6340c5b27fe840` by `tools/sync-vectors.mjs`. Do not edit them here.
+`6cf55e47cf0c02ebb9f9e79e3ed59f72220b7d7f` by `tools/sync-vectors.mjs`. Do not edit them here.
 
 - `account-key-chain-passkeys.json`
 - `account-key-chain-push.json`
@@ -15,5 +15,7 @@ Copied from `spec/vectors` in https://github.com/BryanApellanes/bam.protocol at 
 - `messages.json`
 - `request-proof-v2.json`
 - `request-proof.json`
+- `sealed-frames.json`
+- `sealed-session.json`
 - `signatures.json`
 - `tokens.json`
