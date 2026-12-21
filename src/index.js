@@ -29,6 +29,7 @@ export {
   RelyingPartyPolicy, TYPE_CREATE, TYPE_GET, challengeFor, isSupportedRecoveryKey, readAssertionAuthenticatorData, readClientData,
   recoveryPublicKey, rpTag,
 } from './webauthn.js';
+export { AccountKeyChainPush, AccountKeyPushResult } from './account-key-push.js';
 export {
   MAXIMUM_DOCUMENT_DEPTH, RepositoryLevel, decodeKeyHistory, encodeKeyHistory, keyHistoryAgrees, projectKeyHistory,
 } from './key-history.js';

@@ -242,6 +242,25 @@ with no repeated member, no integer longer than 380 characters and at most 64 ne
 Not here yet: the delayed entries, a passkey's `add-device` and `reset-devices` (bam.protocol#253).
 They are refused as `NotYetSupported`, as the C# verifier refuses them.
 
+### Judging a pushed chain
+
+A domain that holds an accepted chain judges each chain pushed to it with `AccountKeyChainPush`
+(bam.protocol#252), using the same options as its verifier:
+
+```js
+import { AccountKeyChainPush, AccountKeyPushResult } from 'bam.js';
+
+const judge = new AccountKeyChainPush({ level: 'dev', relyingParties });
+const result = await judge.judge(acceptedEnvelopes, pushedEnvelopes);
+if (result.accepted) store(pushedEnvelopes);   // Extended, or Settled: a recovery passkey decided a fork
+else if (result.result === AccountKeyPushResult.Fork) console.log('the chains split at', result.forkSeq);
+```
+
+The other results are `AlreadyHeld`, `Behind`, `Refused` (the push doesn't verify) and
+`ConflictBelowHead` (a removed device key rewrote history). A bad push never rejects; the judge
+rejects only when the accepted chain itself doesn't verify, since the domain's own record then needs
+repair.
+
 ## Tests
 
     npm test                # Node: the vectors, the client against a stand-in host, real sockets
