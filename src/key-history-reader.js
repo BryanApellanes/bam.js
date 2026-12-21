@@ -249,7 +249,9 @@ export class KeyHistoryReader {
       shared = this.#start(accountId, address, cached);
     }
     const outcome = await this.#join(shared, signal);
-    return outcome.kind === 'unavailable' ? this.#fallback(accountId, minimumHeadSeq, outcome.message) : outcome;
+    if (outcome.kind === 'unavailable') return this.#fallback(accountId, minimumHeadSeq, outcome.message);
+    // Every lookup that joined the fetch gets its own result, as a cache hit does (bam.js#49).
+    return outcome.kind === 'found' ? found(outcome.chain, outcome.state, outcome.fromCache, outcome.fetchedAt) : { ...outcome };
   }
 
   // Starts the one fetch the lookups for an account share. When it ends, its answer is remembered and the in-flight

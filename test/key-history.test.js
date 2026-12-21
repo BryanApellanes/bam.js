@@ -307,6 +307,37 @@ test('key history reader: a 304 with nothing cached is unavailable', async () =>
 // ---------------------------------------------------------------------------------------------------------------
 // Shared fetches (bam.protocol#260)
 
+test("key history reader: a caller's write into a found state's key bytes never reaches the next lookup (bam.js#49)", async () => {
+  const time = clock();
+  const source = reader(scripted(json(documentAt(9))).fetch, time);
+  const first = await source.lookup(ACCOUNT, 0);
+  assert.ok(isFound(first, 9));
+  const [fingerprint, device] = [...first.state.devices][0];
+  const original = new Uint8Array(device.key.deviceSpki);
+  device.key.deviceSpki.fill(0);
+  device.key.requestSpki.fill(0);
+  first.state.deviceListedAt(0).deviceSpki.fill(0);
+  const hit = await source.lookup(ACCOUNT, 0);
+  assert.ok(isFound(hit, 9) && hit.fromCache, JSON.stringify(hit.kind));
+  assert.equal(hit.state.devices.get(fingerprint).key.deviceSpki, original);
+  assert.ok(hit.state.devices.get(fingerprint).key.requestSpki.some((byte) => byte !== 0));
+  assert.ok(hit.state.deviceListedAt(0).deviceSpki.some((byte) => byte !== 0));
+});
+
+test('key history reader: lookups that join one fetch each get their own result (bam.js#49)', async () => {
+  const repository = gated();
+  const source = reader(repository.fetch, clock());
+  const asking = source.lookup(ACCOUNT, 0);
+  const joining = source.lookup(ACCOUNT, 0);
+  await settle();
+  assert.equal(repository.pending.length, 1);
+  repository.answer(0, json(documentAt(9)));
+  const [asked, joined] = [await asking, await joining];
+  assert.ok(isFound(asked, 9) && isFound(joined, 9));
+  assert.ok(asked !== joined, 'one result object shared by both lookups');
+  assert.ok(asked.chain[0] !== joined.chain[0], 'one envelope shared by both lookups');
+});
+
 /** A reader whose cached head 7 is six minutes old, on a gated repository that has answered once. */
 async function seeded(etag = null) {
   const time = clock();
