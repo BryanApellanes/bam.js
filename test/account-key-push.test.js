@@ -131,3 +131,35 @@ test("push: a held-branch settle by a passkey re-listed after the fork isn't the
   const result = await verifier.judge(held.envelopes, pushed.envelopes);
   assert.equal([result.result, result.forkSeq], ['Settled', 4]);
 });
+
+test('push: judges the bytes it was given, whatever the caller changes while it awaits', async () => {
+  const pair = PUSH.pairs.find((item) => item.expect.result === 'Settled');
+  const accepted = chain(pair.acceptedBase64);
+  const pushed = chain(pair.pushedBase64);
+  const judging = judge().judge(accepted, pushed);
+  // Change both chains as soon as the judge yields: blank every envelope, and swap the arrays' contents.
+  for (const envelope of [...accepted, ...pushed]) envelope.fill(0);
+  pushed.length = 0;
+  accepted.length = 0;
+  assert.equal(actual(await judging), expected(pair.expect));
+});
+
+test('push: an over-long push is refused as TooManyEntries without one envelope being read', async () => {
+  const limited = new AccountKeyChainPush({ level: 'dev', relyingParties: policyOf(PUSH), maximumEntries: 4 });
+  const accepted = chain(PUSH.pairs[1].acceptedBase64);
+  let reads = 0;
+  const pushed = new Array(5).fill(new Uint8Array(1));
+  Object.defineProperty(pushed, 0, { get: () => { reads++; return new Uint8Array(1); } });
+  const result = await limited.judge(accepted, pushed);
+  assert.equal([actual(result), reads], ['Refused TooManyEntries@-1', 0]);
+});
+
+test("push: copies the envelopes the array holds, not what its own iterator yields", async () => {
+  const pair = PUSH.pairs[1];
+  const accepted = chain(pair.acceptedBase64);
+  const pushed = chain(pair.pushedBase64);
+  pushed[Symbol.iterator] = function* iterate() {
+    for (let i = 0; i < 3; i++) yield new Uint8Array(1);
+  };
+  assert.equal(actual(await judge().judge(accepted, pushed)), expected(pair.expect));
+});

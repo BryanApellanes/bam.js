@@ -11,7 +11,7 @@
 //
 // A recovery is named by its rptag and credential id together. A credential id alone is public: a stolen device can list
 // it again under a fresh salt with its own key. A fork at seq 0 (no shared genesis) is never settled.
-import { accountKeyChainOptions, decodeAccountKeyEntry, decodeAccountKeyEnvelope, verifyAccountKeyChain } from './account-key-chain.js';
+import { accountKeyChainOptions, decodeAccountKeyEntry, decodeAccountKeyEnvelope, snapshot, verifyAccountKeyChain } from './account-key-chain.js';
 import { b64urlEncode } from './encoding.js';
 import { rpTag } from './webauthn.js';
 
@@ -53,8 +53,12 @@ export class AccountKeyChainPush {
    * A bad push never rejects. Rejects with a RangeError when `accepted` is non-empty and doesn't verify: the domain's own
    * record is broken, which no push can be judged against, and the host has to repair it.
    */
-  async judge(accepted, pushed) {
-    if (!Array.isArray(accepted)) throw new TypeError('The accepted chain is an array of envelopes.');
+  async judge(acceptedGiven, pushedGiven) {
+    if (!Array.isArray(acceptedGiven)) throw new TypeError('The accepted chain is an array of envelopes.');
+    // Judge copies: the result describes these bytes, whatever the caller does to its arrays while this awaits.
+    // A chain over maximumEntries comes back uncopied, for the verifier to refuse (pushed) or the judge to throw (accepted).
+    const accepted = snapshot(acceptedGiven, this.#options);
+    const pushed = snapshot(pushedGiven, this.#options);
     const offered = await verifyAccountKeyChain(pushed, this.#options);
     if (!offered.verified) return result(AccountKeyPushResult.Refused, { code: offered.code, seq: offered.seq, message: offered.message });
     const pushedState = offered.state;

@@ -849,12 +849,14 @@ export function accountKeyChainOptions(options) {
  * the {@link AccountKeyState} at the head, or { verified: false, code, seq, message } for the first entry that breaks a
  * rule (seq -1 when the chain as a whole was refused). Bad input never rejects; bad options throw.
  */
-export async function verifyAccountKeyChain(envelopes, options) {
+export async function verifyAccountKeyChain(given, options) {
   const limits = accountKeyChainOptions(options);
-  if (!Array.isArray(envelopes) || envelopes.length === 0) return refuse(AccountKeyRefusal.EmptyChain, -1, 'The chain has no entries.');
-  if (envelopes.length > limits.maximumEntries) {
-    return refuse(AccountKeyRefusal.TooManyEntries, -1, `The chain has ${envelopes.length} entries; at most ${limits.maximumEntries} are allowed.`);
+  if (!Array.isArray(given) || given.length === 0) return refuse(AccountKeyRefusal.EmptyChain, -1, 'The chain has no entries.');
+  if (given.length > limits.maximumEntries) {
+    return refuse(AccountKeyRefusal.TooManyEntries, -1, `The chain has ${given.length} entries; at most ${limits.maximumEntries} are allowed.`);
   }
+  // The verdict is about these bytes, whatever the caller does to its array or envelopes while this awaits.
+  const envelopes = snapshot(given, limits);
   let state = null;
   let prev = '';
   for (let position = 0; position < envelopes.length; position++) {
@@ -909,6 +911,28 @@ export async function verifyAccountKeyChain(envelopes, options) {
     state[INTERNAL].recorded(prev);
   }
   return { verified: true, state };
+}
+
+/**
+ * A copy of a chain's envelopes, each envelope copied into a plain Uint8Array of its own, so verifying or judging it
+ * can't be changed under it. (A Node Buffer's slice() is a view, so the copy is made with the constructor.)
+ *
+ * - A chain longer than `maximumEntries` is returned as it is, uncopied, for the verifier to refuse as TooManyEntries:
+ *   an over-long push is never copied.
+ * - Envelopes are copied by index up to the length read once here, never through the array's own iterator.
+ * - An envelope that isn't a Uint8Array, or is over `maximumEnvelopeBytes`, becomes null, which the verifier refuses as
+ *   EnvelopeTooLarge: the caller's object is never read again, so a resizable buffer can't shrink under the limit.
+ */
+export function snapshot(envelopes, { maximumEntries = ACCOUNT_KEY_MAXIMUM_ENTRIES, maximumEnvelopeBytes = ACCOUNT_KEY_MAXIMUM_ENVELOPE_BYTES } = {}) {
+  if (!Array.isArray(envelopes)) return envelopes;
+  const count = envelopes.length;
+  if (count > maximumEntries) return envelopes;
+  const copies = new Array(count);
+  for (let index = 0; index < count; index++) {
+    const encoded = envelopes[index];
+    copies[index] = encoded instanceof Uint8Array && encoded.length <= maximumEnvelopeBytes ? new Uint8Array(encoded) : null;
+  }
+  return copies;
 }
 
 function place(entry, position, prev, state, level) {
