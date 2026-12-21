@@ -56,8 +56,9 @@ export class AccountKeyChainPush {
   async judge(acceptedGiven, pushedGiven) {
     if (!Array.isArray(acceptedGiven)) throw new TypeError('The accepted chain is an array of envelopes.');
     // Judge copies: the result describes these bytes, whatever the caller does to its arrays while this awaits.
-    const accepted = snapshot(acceptedGiven, this.#options.maximumEnvelopeBytes);
-    const pushed = Array.isArray(pushedGiven) ? snapshot(pushedGiven, this.#options.maximumEnvelopeBytes) : pushedGiven;
+    // A chain over maximumEntries comes back uncopied, for the verifier to refuse (pushed) or the judge to throw (accepted).
+    const accepted = snapshot(acceptedGiven, this.#options);
+    const pushed = snapshot(pushedGiven, this.#options);
     const offered = await verifyAccountKeyChain(pushed, this.#options);
     if (!offered.verified) return result(AccountKeyPushResult.Refused, { code: offered.code, seq: offered.seq, message: offered.message });
     const pushedState = offered.state;

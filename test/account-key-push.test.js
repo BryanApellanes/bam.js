@@ -143,3 +143,23 @@ test('push: judges the bytes it was given, whatever the caller changes while it 
   accepted.length = 0;
   assert.equal(actual(await judging), expected(pair.expect));
 });
+
+test('push: an over-long push is refused as TooManyEntries without one envelope being read', async () => {
+  const limited = new AccountKeyChainPush({ level: 'dev', relyingParties: policyOf(PUSH), maximumEntries: 4 });
+  const accepted = chain(PUSH.pairs[1].acceptedBase64);
+  let reads = 0;
+  const pushed = new Array(5).fill(new Uint8Array(1));
+  Object.defineProperty(pushed, 0, { get: () => { reads++; return new Uint8Array(1); } });
+  const result = await limited.judge(accepted, pushed);
+  assert.equal([actual(result), reads], ['Refused TooManyEntries@-1', 0]);
+});
+
+test("push: copies the envelopes the array holds, not what its own iterator yields", async () => {
+  const pair = PUSH.pairs[1];
+  const accepted = chain(pair.acceptedBase64);
+  const pushed = chain(pair.pushedBase64);
+  pushed[Symbol.iterator] = function* iterate() {
+    for (let i = 0; i < 3; i++) yield new Uint8Array(1);
+  };
+  assert.equal(actual(await judge().judge(accepted, pushed)), expected(pair.expect));
+});
