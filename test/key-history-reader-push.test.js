@@ -360,6 +360,18 @@ test('key history reader push: treats a chain confirmed after now as stale (bam.
   assert.equal(repository.seen.length, 2, 'a chain confirmed after now is not fresh, so the repository was asked');
 });
 
+test("key history reader push: holds a lagging repository's older chain to maximumStaleFor when the clock moved back (bam.protocol#280)", async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(9)), json(documentAt(7)));
+  const source = reader(repository.fetch, time, { maximumStaleFor: 60 * MINUTE });
+  await source.lookup(ACCOUNT, 9);
+  time.now -= 48 * 60 * MINUTE;
+  const back = await source.lookup(ACCOUNT, 9);
+  assert.equal(back.kind, 'unavailable', JSON.stringify(back));
+  assert.ok(back.message.includes('clock moved back'), back.message);
+  assert.equal(repository.seen.length, 2);
+});
+
 test('key history reader push: holds a replayed older chain to maximumStaleFor', async () => {
   const time = clock();
   const repository = scripted(json(documentAt(9)), json(documentAt(7)));

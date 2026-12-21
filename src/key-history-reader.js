@@ -75,7 +75,8 @@ const DEFAULTS = Object.freeze({
  *   repository is down, or a source answers with an older chain than the cached one, a cached chain older than this
  *   makes the lookup unavailable instead, so an outage or a lagging source can't keep a removed device verifying for
  *   longer than this. The age counts from when the repository or the home domain last confirmed the chain (a found
- *   result's `fetchedAt`). null removes the bound, keeping a stale chain for as long as the outage lasts; a verifier
+ *   result's `fetchedAt`); a chain confirmed later than the clock now reads (the clock moved back) counts as older
+ *   than the limit (bam.protocol#280). null removes the bound, keeping a stale chain for as long as the outage lasts; a verifier
  *   open to the public should keep one. It must not be shorter than cacheFor;
  * - `relyingParties` (none): the {@link RelyingPartyPolicy} whose passkeys may sign entries at this level
  *   (bam.protocol#251), such as a recovery passkey's settle (bam.protocol#252). null means RelyingPartyPolicy.NONE: a
@@ -696,9 +697,6 @@ function fetched(lookup, behind = false) {
   return { lookup, behind };
 }
 
-// Every found result is made here, with its own copy of the envelopes: the cached chain is re-verified from its bytes
-// and anchors the account against rewinding, so nothing handed out may alias it (bam.js#48 review). A result's chain
-// is frozen, and a caller's writes into its envelopes stay in that result.
 // Whether something confirmed at `at` is younger than `limit` at `now`. A time later than `now` means the clock moved back,
 // so the age is unknown and it is within no limit: a cached chain is then neither fresh nor within maximumStaleFor
 // (bam.protocol#280).
@@ -711,6 +709,9 @@ function confirmed(now, at) {
   return at > now ? "at a time later than the reader's clock now reads (the clock moved back), so its age is unknown" : `${now - at} ms ago`;
 }
 
+// Every found result is made here, with its own copy of the envelopes: the cached chain is re-verified from its bytes
+// and anchors the account against rewinding, so nothing handed out may alias it (bam.js#48 review). A result's chain
+// is frozen, and a caller's writes into its envelopes stay in that result.
 function found(chain, state, fromCache, fetchedAt) {
   return { kind: 'found', chain: Object.freeze(chain.map((envelope) => new Uint8Array(envelope))), state, fromCache, fetchedAt };
 }
