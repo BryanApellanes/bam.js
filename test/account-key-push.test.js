@@ -95,3 +95,39 @@ test('push: settles only on a settle naming the fork seq itself', async () => {
   }
   assert.ok(PASSKEYS.chain.length > 4);
 });
+
+test("push: judges every settle in one pass, so a thief's settles don't hide the shared passkey's", async () => {
+  // C#: AccountKeyChainPushShould.JudgeEverySettleInOnePass.
+  const shared = await RecoveryPasskey.create();
+  const thief = await RecoveryPasskey.create({ keyName: 'account passkey stranger', salt: new Uint8Array(16).fill(3), credentialId: new Uint8Array(16).fill(4) });
+  const deviceQ = await vectorKey('account passkey device q');
+  const deviceW = await vectorKey('account passkey device w');
+  const verifier = new AccountKeyChainPush({ level: 'dev', relyingParties: POLICY });
+  const held = await new PasskeyChain().byPasskey(shared, retire(deviceW));
+  const settle = { op: 'settle', forkSeq: 4, discardedHash: await envelopeHash(held.envelopes[4]) };
+  const pushed = await new PasskeyChain().byDevice(deviceQ, thief.listing());
+  for (let i = 0; i < 5; i++) await pushed.byPasskey(thief, settle);
+  const onlyThief = await verifier.judge(held.envelopes, pushed.envelopes);
+  assert.equal([onlyThief.result, onlyThief.forkSeq], ['Fork', 4], 'settles by a passkey listed after the fork settle nothing');
+  await pushed.byPasskey(shared, settle);
+  const thenShared = await verifier.judge(held.envelopes, pushed.envelopes);
+  assert.equal([thenShared.result, thenShared.forkSeq], ['Settled', 4], "and they don't hide the shared passkey's settle after them");
+});
+
+test("push: a held-branch settle by a passkey re-listed after the fork isn't the first settle", async () => {
+  // A stolen device removes the shared passkey and lists the same rptag and credential id with its own key (it holds the
+  // salt), then settles with it. That settle doesn't endorse the held branch, so the shared passkey's pushed settle wins.
+  const shared = await RecoveryPasskey.create();
+  const clone = await RecoveryPasskey.create({ keyName: 'account passkey stranger' });
+  const deviceQ = await vectorKey('account passkey device q');
+  const deviceW = await vectorKey('account passkey device w');
+  const verifier = new AccountKeyChainPush({ level: 'dev', relyingParties: POLICY });
+  const held = await new PasskeyChain().byDevice(deviceQ, { op: 'remove-recovery', rpTag: shared.rpTag, credentialId: shared.credentialId });
+  await held.byDevice(deviceQ, clone.listing());
+  await held.byPasskey(clone, { op: 'settle', forkSeq: 4, discardedHash: 'cd'.repeat(32) });
+  assert.equal(clone.rpTag, shared.rpTag);
+  const pushed = await new PasskeyChain().byPasskey(shared, retire(deviceW));
+  await pushed.byPasskey(shared, { op: 'settle', forkSeq: 4, discardedHash: await envelopeHash(held.envelopes[4]) });
+  const result = await verifier.judge(held.envelopes, pushed.envelopes);
+  assert.equal([result.result, result.forkSeq], ['Settled', 4]);
+});
