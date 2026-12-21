@@ -213,7 +213,134 @@ test('key history reader push: judges again when the cached entry changed while 
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+// Undecided: the paths a real verifier and a single-request fetch can't reach on their own, held to their contract
+// (bam.py#28 review)
+
+test('key history reader push: verifies the fetched chain alone when nothing of the cached one verifies', async () => {
+  // A relying-party policy can't refuse genesis (a device key signs it), so the cached chain is made to fail at genesis
+  // by changing its first envelope's bytes: a found result's chain is the cached array, sharing its envelopes.
+  const seen = warnings();
+  const time = clock();
+  const repository = scripted(json(documentAt(9), '"a"'), status(304), unreachable);
+  const source = reader(repository.fetch, time, {}, { logger: seen.logger });
+  const first = await source.lookup(ACCOUNT, 0);
+  first.chain[0].fill(0);
+  time.now += 6 * MINUTE;
+  const revalidated = await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  const offline = await source.lookup(ACCOUNT, 0);
+  assert.ok(isRefused(revalidated, LookupRefusal.Unverified), show(revalidated));
+  assert.equal(seen.messages.length, 1, JSON.stringify(seen.messages));
+  assert.ok(seen.messages[0].includes('no part of it does'), seen.messages[0]);
+  assert.equal(offline.kind, 'unavailable', 'the dropped chain is no longer cached');
+  assert.equal(repository.seen.length, 3);
+});
+
+test('key history reader push: answers unavailable and keeps the cache when the judge rejects', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(7)), json(documentAt(9)));
+  let raising = false;
+  const real = new AccountKeyChainPush({ level: 'dev' });
+  const push = {
+    judge(accepted, pushed) {
+      return raising ? Promise.reject(new RangeError("The accepted chain doesn't verify.")) : real.judge(accepted, pushed);
+    },
+  };
+  const source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, push });
+  await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  raising = true;
+  const result = await source.lookup(ACCOUNT, 9);
+  // Within refetchAfter the error is replayed, and the cached chain answers a seq it reaches without asking.
+  const cached = await source.lookup(ACCOUNT, 0);
+  assert.equal(result.kind, 'unavailable', show(result));
+  assert.ok(result.message.includes("verified and then didn't"), result.message);
+  assert.ok(isFound(cached, 7, START) && cached.fromCache, 'the cached chain is left as it was: ' + show(cached));
+  assert.equal(repository.seen.length, 2);
+});
+
+test('key history reader push: gives up after four judgements when the cached entry keeps changing', async () => {
+  // Fetches for one account share one request, so another settle for it only runs alongside one whose lookups all
+  // aborted. Four such lookups each fetch head 8 and wait in the judge; the lookup under test fetches head 9, and each
+  // time it is judged it lets one of them finish, which replaces the cached entry before its own judgement returns.
+  const time = clock();
+  let fetches = 0;
+  const repository = routed(() => {
+    fetches++;
+    return json(documentAt(fetches === 1 ? 7 : fetches <= 5 ? 8 : 9));
+  });
+  const real = new AccountKeyChainPush({ level: 'dev' });
+  const waiting = [];
+  const stamps = [];
+  let calls = 0;
+  let source = null;
+  // Resolves once a lookup the cache answers on its own says the entry was confirmed at `stamp`. A lookup the cache
+  // can't answer joins the fetch under test, and is aborted.
+  const storedAt = async (stamp) => {
+    for (;;) {
+      const probe = new AbortController();
+      const looking = source.lookup(ACCOUNT, 0, probe.signal);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      probe.abort();
+      const answer = await looking.catch(() => null);
+      if (answer?.fetchedAt === stamp) return;
+    }
+  };
+  const push = {
+    async judge(accepted, pushed) {
+      if (pushed.length === 9) {
+        const opened = gate();
+        waiting.push(opened);
+        await opened.wait();
+      } else if (pushed.length === 10) {
+        const index = calls++;
+        if (index < waiting.length) {
+          waiting[index].open();
+          await within(storedAt(stamps[index]), 10 * SECOND, `the entry stored by the ${index + 1}th settle`);
+        }
+      }
+      return real.judge(accepted, pushed);
+    },
+  };
+  source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, push });
+  await source.lookup(ACCOUNT, 0);
+  time.now += 6 * MINUTE;
+  for (let i = 0; i < 4; i++) {
+    time.now += SECOND;
+    stamps.push(time.now);
+    const leaving = new AbortController();
+    const left = source.lookup(ACCOUNT, 0, leaving.signal);
+    await within((async () => { while (waiting.length <= i) await new Promise((resolve) => setTimeout(resolve, 1)); })(), 10 * SECOND, 'a settle reaching the judge');
+    leaving.abort();
+    await left.catch(() => {});
+  }
+  time.now += SECOND;
+  const result = await within(source.lookup(ACCOUNT, 9), 30 * SECOND, 'the lookup under test');
+  assert.equal(result.kind, 'unavailable', show(result));
+  assert.ok(result.message.includes('kept changing'), result.message);
+  assert.equal(calls, 4);
+  // The chain under test (head 9) was never stored: the cache holds what the other settles stored.
+  const after = await source.lookup(ACCOUNT, 0);
+  assert.ok(isFound(after, 8, stamps[3]) && after.fromCache, show(after));
+});
+
+// ---------------------------------------------------------------------------------------------------------------
 // Renewing
+
+test('key history reader push: holds a replayed older chain to maximumStaleFor', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(9)), json(documentAt(7)));
+  const source = reader(repository.fetch, time, { maximumStaleFor: 60 * MINUTE });
+  await source.lookup(ACCOUNT, 9);
+  time.now += 3590 * SECOND;
+  const behind = await source.lookup(ACCOUNT, 9);
+  time.now += 12 * SECOND;
+  const replayed = await source.lookup(ACCOUNT, 9);
+  assert.ok(isFound(behind, 9), show(behind));
+  assert.equal(replayed.kind, 'unavailable', show(replayed));
+  assert.ok(replayed.message.includes('maximumStaleFor'), replayed.message);
+  assert.equal(repository.seen.length, 2, 'the replay answered without asking');
+});
 
 test('key history reader push: renews the cached chain when the same chain comes back', async () => {
   const time = clock();
