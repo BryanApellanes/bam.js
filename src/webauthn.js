@@ -152,14 +152,19 @@ export class RelyingPartyPolicy {
 
   /**
    * A policy for a level: `entries` is an iterable of { rpId, origins }, each RP id a lowercase DNS name with at least
-   * one origin and no blank one, and no RP id twice. Throws RangeError for anything out of form.
+   * one origin and no blank one (origins a list, never a bare string), and no RP id twice. Throws RangeError for
+   * anything out of form.
    */
   static forLevel(level, entries) {
     if (!LEVELS.includes(level)) throw new RangeError('The level must be dev, test or prod.');
     const origins = new Map();
     for (const entry of entries ?? []) {
       if (!isRpId(entry?.rpId)) throw new RangeError('Every RP id must be a lowercase DNS name.');
-      const listed = Array.from(entry.origins ?? []);
+      const given = entry.origins;
+      if (typeof given === 'string' || typeof given?.[Symbol.iterator] !== 'function') {
+        throw new RangeError(`${entry.rpId}'s origins must be a list of origins, never one string.`);
+      }
+      const listed = Array.from(given);
       if (listed.length === 0 || listed.some((origin) => typeof origin !== 'string' || isBlank(origin))) {
         throw new RangeError(`${entry.rpId} must have at least one origin, and no blank one.`);
       }

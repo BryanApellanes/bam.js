@@ -341,6 +341,8 @@ test('policy: refuses entries out of form', () => {
     ['dev', [{ rpId: 'WhoIAm.is', origins: ['https://dev.whoiam.is'] }]],
     ['dev', [{ rpId: 'whoiam.is', origins: [] }]],
     ['dev', [{ rpId: 'whoiam.is' }]],
+    ['dev', [{ rpId: 'whoiam.is', origins: 'https://dev.whoiam.is' }]],
+    ['dev', [{ rpId: 'whoiam.is', origins: 7 }]],
     ['dev', [{ rpId: 'whoiam.is', origins: [' '] }]],
     ['dev', [{ rpId: 'whoiam.is', origins: ['　'] }]],
     ['dev', [{ rpId: 'whoiam.is', origins: [7] }]],
