@@ -181,7 +181,7 @@ test('account key chain: canonicalizeSignature turns the high-S twin back into t
   assert.throws(() => canonicalizeSignature(new Uint8Array(8)));
 });
 
-test('account key chain: a passkey-signed entry and reset-devices are NotYetSupported (part C)', async () => {
+test('account key chain: holds a passkey signer to a WebAuthn envelope, and reset-devices waits for the delay rules', async () => {
   const passkey = encodeAccountKeyEnvelope({
     kind: SignatureKind.Der,
     payload: encodeAccountKeyEntry({
@@ -191,7 +191,7 @@ test('account key chain: a passkey-signed entry and reset-devices are NotYetSupp
     signature: decodeAccountKeyEnvelope(chain()[1]).signature,
   });
   const byPasskey = await verifyAccountKeyChain([...chain(), passkey], { level: 'dev' });
-  assert.equal([byPasskey.code, byPasskey.seq], [AccountKeyRefusal.NotYetSupported, 10]);
+  assert.equal([byPasskey.code, byPasskey.seq], [AccountKeyRefusal.WrongSignatureKind, 10]);
   const genesis = decodeAccountKeyEntry(decodeAccountKeyEnvelope(chain()[0]).payload).operation.device;
   const reset = await nextEntry({ op: 'reset-devices', device: { ...genesis, name: 'Reset' }, cancelledSeq: 4 });
   const resetResult = await verifyAccountKeyChain([...chain(), reset], { level: 'dev' });

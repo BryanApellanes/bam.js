@@ -2,12 +2,17 @@
 // keys and recovery passkeys speak for an account. This mirrors bam.protocol's C# Bam.Protocol.Accounts: the envelope
 // and entry codecs, AccountKeyChainVerifier and the AccountKeyState it folds a chain to.
 //
-// This is part B of bam.protocol#103: entries signed by device keys. A passkey-signed entry or a reset-devices entry is
-// refused as NotYetSupported, as the C# verifier refuses it, rather than half checked.
+// This is part B of bam.protocol#103 (entries signed by device keys) and part C's first slice (bam.protocol#251): a
+// recovery passkey's WebAuthn assertion, checked against the verifier's relying-party policy, may sign remove-device,
+// mark-compromised and settle. The delayed entries (a passkey's add-device, and reset-devices) are refused as
+// NotYetSupported until part C's delay rules land (bam.protocol#253), as the C# verifier refuses them.
 import { coseKeyProblem } from './cose-key.js';
 import { isCanonicalSignature } from './content-signature.js';
 import { b64urlEncode, strictB64urlDecode, toHex, utf8 } from './encoding.js';
 import { canonicalSpki, verify } from './keys.js';
+import {
+  RelyingPartyPolicy, TYPE_GET, challengeFor, readAssertionAuthenticatorData, readClientData, recoveryPublicKey, rpTag,
+} from './webauthn.js';
 
 /** An entry's tag: the first line of its payload. */
 export const ACCOUNT_KEY_TAG = 'BAM-ACCOUNT-KEY-1';
@@ -36,6 +41,8 @@ export const AccountKeyRefusal = Object.freeze(Object.fromEntries([
   'SoftwareKeyCannotAddDevice', 'SoftwareKeyCannotRemoveHardware', 'KeyAlreadyListed', 'UnknownKey', 'WouldLoosenRemoval',
   'RecoveryAlreadyListed', 'UnknownRecovery', 'DomainAlreadyLinked', 'DomainNotLinked',
   'NotYetSupported',
+  'SoftwareKeyCannotChangeRecovery', 'UnsupportedRecoveryKey', 'RpIdNotAllowed', 'OriginNotAllowed', 'BadAssertion', 'RpTagMismatch',
+  'PasskeyCannotSign', 'PasskeyCannotRemoveLastDevice', 'BadSettle',
 ].map((code) => [code, code])));
 
 /** How {@link AccountKeyState#resolveChainRef} found a chainRef, checked in this order. */
@@ -47,7 +54,7 @@ export const ChainRefResolution = Object.freeze({
   KeyNotListedThere: 'KeyNotListedThere',
 });
 
-const OPS = ['genesis', 'add-device', 'remove-device', 'add-recovery', 'remove-recovery', 'link', 'unlink', 'mark-compromised', 'reset-devices'];
+const OPS = ['genesis', 'add-device', 'remove-device', 'add-recovery', 'remove-recovery', 'link', 'unlink', 'mark-compromised', 'reset-devices', 'settle'];
 const PROTECTIONS = ['software', 'hardware', 'strongbox'];
 const REASONS = ['retired', 'compromised'];
 const MAXIMUM_CREDENTIAL_BYTES = 1023;
@@ -196,7 +203,8 @@ export function encodeAccountKeyEntry(entry) {
  * - remove-device: fingerprint, reason ('retired' or 'compromised'), compromisedSince (null for retired);
  * - add-recovery: rpTag, credentialId, coseKey; remove-recovery: rpTag, credentialId;
  * - link: domainTag, handleTag, nonce; unlink: domainTag;
- * - mark-compromised: fingerprint, since.
+ * - mark-compromised: fingerprint, since;
+ * - settle: forkSeq (at least 1), discardedHash (lowercase hex).
  *
  * Whole numbers are as {@link wholeNumber} gives them. Throws {@link AccountKeyCodecError} for anything but the one
  * encoding of valid fields: the payload is parsed, encoded again and compared byte for byte.
@@ -320,6 +328,14 @@ function readOperation(op, reader) {
       if (reader.problem) fail();
       return { op, domainTag };
     }
+    case 'settle': {
+      const forkText = reader.next('forkseq');
+      const discardedHash = reader.next('discarded');
+      if (reader.problem) fail();
+      const forkSeq = decimal(forkText);
+      if (forkSeq === null) fail('forkseq is not a decimal in its one spelling.');
+      return { op, forkSeq, discardedHash };
+    }
     default: {
       const fingerprint = reader.next('fingerprint');
       const sinceText = reader.next('since');
@@ -382,6 +398,8 @@ function operationLines(operation) {
       return ['domaintag:' + operation.domainTag];
     case 'mark-compromised':
       return ['fingerprint:' + operation.fingerprint, 'since:' + String(operation.since)];
+    case 'settle':
+      return ['forkseq:' + String(operation.forkSeq), 'discarded:' + operation.discardedHash];
     default:
       return [...deviceLines(operation.device), 'cancelled:' + String(operation.cancelledSeq)];
   }
@@ -438,6 +456,9 @@ function entryProblem(entry) {
     case 'mark-compromised':
       if (!isHex64(operation.fingerprint)) return 'fingerprint must be 64 lowercase hex characters.';
       return isWhole(operation.since) ? null : 'since is a whole number from 0 to 2^63 - 1.';
+    case 'settle':
+      if (!isWhole(operation.forkSeq) || operation.forkSeq < 1) return 'forkseq must be at least 1: two branches always share genesis.';
+      return isHex64(operation.discardedHash) ? null : 'discarded must be 64 lowercase hex characters.';
     default:
       return isWhole(operation.cancelledSeq) ? deviceProblem(operation.device) : 'cancelled is a whole number from 0 to 2^63 - 1.';
   }
@@ -672,20 +693,12 @@ function fold(state, entry, signer) {
       if (softwareReachesPast(operation.fingerprint)) {
         return [AccountKeyRefusal.SoftwareKeyCannotRemoveHardware, 'A Software device key may mark only Software keys compromised (D8).'];
       }
-      if (status.reason === 'compromised' && operation.since >= status.compromisedSince) {
-        return [AccountKeyRefusal.WouldLoosenRemoval, `The key is already compromised since ${status.compromisedSince}; mark-compromised can only move that earlier.`];
-      }
-      inner.markCompromised(operation.fingerprint, operation.since);
-      return null;
+      return tighten(state, operation, status);
     }
     case 'add-recovery':
-      if (inner.hasRecovery(operation.rpTag, operation.credentialId)) return [AccountKeyRefusal.RecoveryAlreadyListed, 'add-recovery lists a passkey already listed.'];
-      inner.addRecovery({ rpTag: operation.rpTag, credentialId: operation.credentialId, coseKey: operation.coseKey, addedSeq: seq });
-      return null;
     case 'remove-recovery':
-      if (!inner.hasRecovery(operation.rpTag, operation.credentialId)) return [AccountKeyRefusal.UnknownRecovery, "remove-recovery names a passkey that isn't listed."];
-      inner.removeRecovery(operation.rpTag, operation.credentialId);
-      return null;
+      if (signer.protection === 'software') return [AccountKeyRefusal.SoftwareKeyCannotChangeRecovery, `A Software device key can't sign ${operation.op}.`];
+      return changeRecovery(state, operation, seq);
     case 'link':
       if (inner.links.has(operation.domainTag)) return [AccountKeyRefusal.DomainAlreadyLinked, 'link names a domain already linked.'];
       inner.links.set(operation.domainTag, Object.freeze({ domainTag: operation.domainTag, handleTag: operation.handleTag, nonce: operation.nonce, linkedSeq: seq }));
@@ -694,33 +707,145 @@ function fold(state, entry, signer) {
       if (!inner.links.has(operation.domainTag)) return [AccountKeyRefusal.DomainNotLinked, "unlink names a domain that isn't linked."];
       inner.links.delete(operation.domainTag);
       return null;
+    case 'settle':
+      return [AccountKeyRefusal.BadSettle, 'Only a recovery passkey settles a fork (D4).'];
     default:
-      return [AccountKeyRefusal.NotYetSupported, `${operation.op} is checked by the passkey rules, which aren't here yet.`];
+      return [AccountKeyRefusal.NotYetSupported, `${operation.op} is checked by part C's delay rules, which aren't here yet (bam.protocol#253).`];
   }
+}
+
+// add-recovery and remove-recovery, once the signer may sign them. Returns null once applied, or [code, message].
+function changeRecovery(state, operation, seq) {
+  const inner = state[INTERNAL];
+  if (operation.op === 'add-recovery') {
+    if (recoveryPublicKey(operation.coseKey) === null) return [AccountKeyRefusal.UnsupportedRecoveryKey, "A recovery passkey's key must be ES256 on P-256."];
+    if (inner.hasRecovery(operation.rpTag, operation.credentialId)) return [AccountKeyRefusal.RecoveryAlreadyListed, 'add-recovery lists a passkey already listed.'];
+    inner.addRecovery({ rpTag: operation.rpTag, credentialId: operation.credentialId, coseKey: operation.coseKey, addedSeq: seq });
+    return null;
+  }
+  if (!inner.hasRecovery(operation.rpTag, operation.credentialId)) return [AccountKeyRefusal.UnknownRecovery, "remove-recovery names a passkey that isn't listed."];
+  inner.removeRecovery(operation.rpTag, operation.credentialId);
+  return null;
+}
+
+// mark-compromised only ever moves a compromise earlier.
+function tighten(state, operation, status) {
+  if (status.reason === 'compromised' && operation.since >= status.compromisedSince) {
+    return [AccountKeyRefusal.WouldLoosenRemoval, `The key is already compromised since ${status.compromisedSince}; mark-compromised can only move that earlier.`];
+  }
+  state[INTERNAL].markCompromised(operation.fingerprint, operation.since);
+  return null;
+}
+
+// Checks a passkey-signed envelope, in the spec's order. Returns { recovery } for the recovery that signed, or
+// { refusal: [code, message] }. Every byte but the signature is signed or bound to something signed, and the
+// signature has one form, so the envelope has one encoding and one hash.
+async function checkPasskey(envelope, entry, state, policy) {
+  const no = (code, message) => ({ refusal: [code, message] });
+  if (envelope.kind !== SignatureKind.WebAuthn) return no(AccountKeyRefusal.WrongSignatureKind, "A recovery passkey's signature is carried as a WebAuthn assertion.");
+  const rpId = envelope.rpId;
+  if (rpId !== entry.signer.rpId) return no(AccountKeyRefusal.BadAssertion, "The envelope's RP id isn't the signer line's RP id.");
+  if (!policy.allowsRpId(rpId)) return no(AccountKeyRefusal.RpIdNotAllowed, `The RP id ${rpId} isn't a relying party of this level.`);
+  const listed = state.recoveries.filter((recovery) => same(recovery.credentialId, entry.signer.credentialId));
+  if (listed.length === 0) return no(AccountKeyRefusal.UnknownRecovery, "The signer isn't a listed recovery passkey.");
+  const tag = await rpTag(envelope.salt, rpId);
+  const recovery = listed.find((candidate) => candidate.rpTag === tag);
+  if (!recovery) return no(AccountKeyRefusal.RpTagMismatch, "The salt and RP id don't give the listed recovery passkey's rptag.");
+  const { clientData, problem } = readClientData(envelope.clientDataJson);
+  if (!clientData) return no(AccountKeyRefusal.BadAssertion, problem);
+  if (clientData.type !== TYPE_GET) return no(AccountKeyRefusal.BadAssertion, "clientDataJSON's type isn't webauthn.get.");
+  if (clientData.challenge !== await challengeFor(envelope.payload)) {
+    return no(AccountKeyRefusal.BadAssertion, "clientDataJSON's challenge isn't the payload's challenge.");
+  }
+  if (clientData.crossOrigin) return no(AccountKeyRefusal.BadAssertion, 'The assertion ran in a cross-origin frame.');
+  if (!policy.allowsOrigin(rpId, clientData.origin)) {
+    return no(AccountKeyRefusal.OriginNotAllowed, `The origin ${printable(clientData.origin)} isn't allowed for ${rpId}.`);
+  }
+  const read = readAssertionAuthenticatorData(envelope.authenticatorData);
+  if (!read.authenticatorData) return no(AccountKeyRefusal.BadAssertion, read.problem);
+  const data = read.authenticatorData;
+  if (!same(data.rpIdHash, new Uint8Array(await crypto.subtle.digest('SHA-256', utf8(rpId))))) {
+    return no(AccountKeyRefusal.BadAssertion, "authenticatorData's rpIdHash isn't the SHA-256 of the RP id.");
+  }
+  if (!data.userPresent || !data.userVerified) return no(AccountKeyRefusal.BadAssertion, 'authenticatorData must have both UP and UV set.');
+  if (!data.extensionsAreAMap) return no(AccountKeyRefusal.BadAssertion, "authenticatorData's extensions aren't a CBOR map.");
+  if (!isCanonicalSignature(envelope.signature)) return no(AccountKeyRefusal.NonCanonicalSignature, "The passkey's signature is not strict DER with a low S.");
+  const key = recoveryPublicKey(recovery.coseKey);
+  const clientHash = new Uint8Array(await crypto.subtle.digest('SHA-256', envelope.clientDataJson));
+  const signed = new Uint8Array(envelope.authenticatorData.length + clientHash.length);
+  signed.set(envelope.authenticatorData, 0);
+  signed.set(clientHash, envelope.authenticatorData.length);
+  if (key === null || !(await verify(key, signed, envelope.signature))) {
+    return no(AccountKeyRefusal.BadSignature, "The assertion's signature doesn't verify under the recovery passkey's key.");
+  }
+  return { recovery };
+}
+
+// Applies what a recovery passkey may sign. Returns null once applied, or [code, message].
+function foldPasskey(state, entry) {
+  const inner = state[INTERNAL];
+  const operation = entry.operation;
+  switch (operation.op) {
+    case 'remove-device':
+      if (!inner.devices.has(operation.fingerprint)) return [AccountKeyRefusal.UnknownKey, "remove-device names a key that isn't a current device key."];
+      if (inner.devices.size === 1) return [AccountKeyRefusal.PasskeyCannotRemoveLastDevice, "A recovery passkey can't remove the last current device key."];
+      inner.removeDevice(operation.fingerprint, operation.reason, operation.compromisedSince, entry.seq);
+      return null;
+    case 'mark-compromised': {
+      const status = state.keyStatusAt(operation.fingerprint);
+      if (status.kind !== 'removed' || status.role !== 'device') return [AccountKeyRefusal.UnknownKey, "mark-compromised names a key that isn't a removed device key."];
+      return tighten(state, operation, status);
+    }
+    case 'settle':
+      if (operation.forkSeq >= entry.seq) return [AccountKeyRefusal.BadSettle, 'settle names a fork at or after its own seq.'];
+      if (state.hashAt(operation.forkSeq) === operation.discardedHash) return [AccountKeyRefusal.BadSettle, "settle discards the chain's own entry at the fork."];
+      return null;
+    case 'add-device':
+    case 'reset-devices':
+      return [AccountKeyRefusal.NotYetSupported, `A passkey-signed ${operation.op} is delayed, and part C's delay rules aren't here yet (bam.protocol#253).`];
+    default:
+      return [AccountKeyRefusal.PasskeyCannotSign, `A recovery passkey can't sign ${operation.op}.`];
+  }
+}
+
+// Text from a caller, safe to put in a message: control, format and separator characters escaped, and cut to a length.
+function printable(text, limit = 200) {
+  const points = Array.from(text);
+  const shown = points.slice(0, limit).map((character) => (character !== ' ' && /[\p{C}\p{Z}]/u.test(character)
+    ? '\\u' + character.codePointAt(0).toString(16).padStart(4, '0')
+    : character)).join('');
+  return shown + (points.length > limit ? '...' : '');
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Verifier
 
 /**
- * Checks a verifier's options: { level, maximumEntries, maximumEnvelopeBytes }. Throws for a level that isn't dev,
- * test or prod (there is no default), or a limit out of range.
+ * Checks a verifier's options: { level, maximumEntries, maximumEnvelopeBytes, relyingParties }. Throws for a level that
+ * isn't dev, test or prod (there is no default), a limit out of range, or relyingParties that isn't a
+ * {@link RelyingPartyPolicy} for the same level. Without relyingParties, every passkey-signed entry is refused as
+ * RpIdNotAllowed.
  */
 export function accountKeyChainOptions(options) {
   const level = options?.level;
   if (!LEVELS.includes(level)) throw new RangeError('The level is dev, test or prod; a verifier has no default level.');
+  const relyingParties = options.relyingParties ?? RelyingPartyPolicy.NONE;
+  if (!(relyingParties instanceof RelyingPartyPolicy)) throw new TypeError('relyingParties must be a RelyingPartyPolicy.');
+  if (relyingParties.level !== null && relyingParties.level !== level) {
+    throw new RangeError(`The relying-party policy is for ${relyingParties.level}; the verifier accepts ${level} chains.`);
+  }
   const maximumEntries = options.maximumEntries ?? ACCOUNT_KEY_MAXIMUM_ENTRIES;
   const maximumEnvelopeBytes = options.maximumEnvelopeBytes ?? ACCOUNT_KEY_MAXIMUM_ENVELOPE_BYTES;
   if (!Number.isSafeInteger(maximumEntries) || maximumEntries < 1) throw new RangeError('maximumEntries must be at least 1.');
   if (!Number.isSafeInteger(maximumEnvelopeBytes) || maximumEnvelopeBytes < 1 || maximumEnvelopeBytes > ACCOUNT_KEY_MAXIMUM_ENVELOPE_BYTES) {
     throw new RangeError(`maximumEnvelopeBytes must be 1 to ${ACCOUNT_KEY_MAXIMUM_ENVELOPE_BYTES}.`);
   }
-  return Object.freeze({ level, maximumEntries, maximumEnvelopeBytes });
+  return Object.freeze({ level, maximumEntries, maximumEnvelopeBytes, relyingParties });
 }
 
 /**
  * Verifies a chain from genesis: `envelopes` is the encoded envelopes in order, genesis first, and `options` is
- * { level, maximumEntries, maximumEnvelopeBytes } with the level required. Resolves to { verified: true, state } with
+ * { level, maximumEntries, maximumEnvelopeBytes, relyingParties } with the level required. Resolves to { verified: true, state } with
  * the {@link AccountKeyState} at the head, or { verified: false, code, seq, message } for the first entry that breaks a
  * rule (seq -1 when the chain as a whole was refused). Bad input never rejects; bad options throw.
  */
@@ -757,9 +882,18 @@ export async function verifyAccountKeyChain(envelopes, options) {
     }
     const misplaced = place(entry, position, prev, state, limits.level);
     if (misplaced) return misplaced;
-    if (isPasskey(entry.signer) || operation.op === 'reset-devices') {
-      return refuse(AccountKeyRefusal.NotYetSupported, position,
-        "Passkey-signed entries and reset-devices are checked by rules that aren't here yet (bam.protocol#103 part C).");
+    if (isPasskey(entry.signer)) {
+      if (state === null) return refuse(AccountKeyRefusal.PasskeyCannotSign, position, 'Genesis is signed by the device key it lists, never by a passkey.');
+      const checked = await checkPasskey(envelope, entry, state, limits.relyingParties);
+      if (checked.refusal) return refuse(checked.refusal[0], position, checked.refusal[1]);
+      const broken = foldPasskey(state, entry);
+      if (broken) return refuse(broken[0], position, broken[1]);
+      prev = await sha256Hex(encoded);
+      state[INTERNAL].recorded(prev);
+      continue;
+    }
+    if (operation.op === 'reset-devices') {
+      return refuse(AccountKeyRefusal.NotYetSupported, position, "reset-devices is checked by part C's delay rules, which aren't here yet (bam.protocol#253).");
     }
     const signer = signerOf(entry, state);
     if (signer.refusal) return refuse(signer.refusal[0], position, signer.refusal[1]);
@@ -838,6 +972,11 @@ function decimal(text) {
 function isWhole(value) {
   if (typeof value === 'bigint') return value >= 0n && value <= LONG_MAX;
   return Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Whether text is only Unicode White_Space (or empty), as C#'s string.IsNullOrWhiteSpace says. */
+export function isBlank(text) {
+  return Array.from(text).every((character) => WHITE_SPACE.has(character.codePointAt(0)));
 }
 
 function strictUtf8(bytes) {
