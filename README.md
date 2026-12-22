@@ -201,7 +201,9 @@ stays.
   restart forgets it. A found result's `fetchedAt` says when the repository (or the home domain) last
   confirmed its chain, on the reader's clock.
   Each found result carries its own frozen copy of the envelopes, so writing into one can't change
-  the chain the reader holds. Nothing answered from the cache is older than `maximumStaleFor`, a
+  the chain the reader holds. Its `state` is frozen and shared, and its `devices`, `recoveries` and
+  `deviceListedAt` hand out fresh copies of the key bytes on every read, so read them once rather
+  than in a loop. Every other answer (refused, unavailable, not found) is frozen (bam.js#49). Nothing answered from the cache is older than `maximumStaleFor`, a
   replayed answer for a seq past the head included.
 - **Asking less.** Lookups for one account share one request while it is in flight. After an answer,
   the reader answers that account again without asking for `refetchAfter` (15 seconds), even for a

@@ -307,6 +307,77 @@ test('key history reader: a 304 with nothing cached is unavailable', async () =>
 // ---------------------------------------------------------------------------------------------------------------
 // Shared fetches (bam.protocol#260)
 
+test("key history reader: a caller's write into a found state's key bytes never reaches the next lookup (bam.js#49)", async () => {
+  const time = clock();
+  const source = reader(scripted(json(documentAt(9))).fetch, time);
+  const first = await source.lookup(ACCOUNT, 0);
+  assert.ok(isFound(first, 9));
+  const [fingerprint, device] = [...first.state.devices][0];
+  const original = new Uint8Array(device.key.deviceSpki);
+  device.key.deviceSpki.fill(0);
+  device.key.requestSpki.fill(0);
+  first.state.deviceListedAt(0).deviceSpki.fill(0);
+  const hit = await source.lookup(ACCOUNT, 0);
+  assert.ok(isFound(hit, 9) && hit.fromCache, JSON.stringify(hit.kind));
+  assert.equal(hit.state.devices.get(fingerprint).key.deviceSpki, original);
+  assert.ok(hit.state.devices.get(fingerprint).key.requestSpki.some((byte) => byte !== 0));
+  assert.ok(hit.state.deviceListedAt(0).deviceSpki.some((byte) => byte !== 0));
+});
+
+test("key history reader: a caller can't write into a joined or replayed refusal, chainRefusal included (bam.js#49 review)", async () => {
+  const item = vectors.refusedDocuments.find((entry) => entry.name === 'an entry is left out');
+  const repository = gated();
+  const source = reader(repository.fetch, clock());
+  const asking = source.lookup(ACCOUNT, 0);
+  const joining = source.lookup(ACCOUNT, 0);
+  await settle();
+  repository.answer(0, json(item.documentJson));
+  const [asked, joined] = [await asking, await joining];
+  const replayed = await source.lookup(ACCOUNT, 0);
+  assert.equal(repository.pending.length, 1, 'the refusal was replayed, not fetched again');
+  assert.equal(asked.code, LookupRefusal.Unverified, JSON.stringify(asked));
+  for (const result of [asked, joined, replayed]) {
+    assert.throws(() => { result.kind = 'found'; }, TypeError);
+    assert.throws(() => { result.message = 'edited by caller'; }, TypeError);
+    assert.throws(() => { result.chainRefusal.code = 'edited'; }, TypeError);
+  }
+  const after = await source.lookup(ACCOUNT, 0);
+  assert.equal([after.kind, after.code, after.chainRefusal.code], ['refused', LookupRefusal.Unverified, 'SeqOutOfOrder']);
+  assert.ok(!after.message.includes('edited'), after.message);
+});
+
+test("key history reader: a replayed 404 can't be turned into a found answer (bam.js#49 review)", async () => {
+  const source = reader(scripted(status(404)).fetch, clock());
+  const first = await source.lookup(ACCOUNT, 0);
+  assert.equal(first.kind, 'notFound');
+  assert.throws(() => { first.kind = 'found'; }, TypeError);
+  const replayed = await source.lookup(ACCOUNT, 0);
+  assert.equal(replayed.kind, 'notFound');
+});
+
+test("account key state: a caller can't add or replace a member on a shared state (bam.js#49 review)", async () => {
+  const source = reader(scripted(json(documentAt(9))).fetch, clock());
+  const first = await source.lookup(ACCOUNT, 0);
+  assert.throws(() => { first.state.keyStatusAt = () => ({ kind: 'current' }); }, TypeError);
+  assert.throws(() => { first.state.extra = 1; }, TypeError);
+  const hit = await source.lookup(ACCOUNT, 0);
+  assert.equal(hit.state.keyStatusAt('0'.repeat(64)).kind, 'unknown');
+});
+
+test('key history reader: lookups that join one fetch each get their own result (bam.js#49)', async () => {
+  const repository = gated();
+  const source = reader(repository.fetch, clock());
+  const asking = source.lookup(ACCOUNT, 0);
+  const joining = source.lookup(ACCOUNT, 0);
+  await settle();
+  assert.equal(repository.pending.length, 1);
+  repository.answer(0, json(documentAt(9)));
+  const [asked, joined] = [await asking, await joining];
+  assert.ok(isFound(asked, 9) && isFound(joined, 9));
+  assert.ok(asked !== joined, 'one result object shared by both lookups');
+  assert.ok(asked.chain[0] !== joined.chain[0], 'one envelope shared by both lookups');
+});
+
 /** A reader whose cached head 7 is six minutes old, on a gated repository that has answered once. */
 async function seeded(etag = null) {
   const time = clock();

@@ -59,6 +59,23 @@ test('account key chain: the vector chain verifies to the vector state', async (
   assert.equal(Object.isFrozen(state.deviceListedAt(0)), true);
 });
 
+test("account key chain: a state hands out its own copies of key bytes, so a caller's write stays with the caller (bam.js#49)", async () => {
+  const { state } = await verifyAccountKeyChain(chain(), { level: 'dev' });
+  const recovery = state.recoveries[0];
+  const [credentialId, coseKey] = [new Uint8Array(recovery.credentialId), new Uint8Array(recovery.coseKey)];
+  recovery.credentialId.fill(0);
+  recovery.coseKey.fill(0);
+  const device = [...state.devices.values()][0];
+  const spki = new Uint8Array(device.key.deviceSpki);
+  device.key.deviceSpki.fill(0);
+  const listed = new Uint8Array(state.deviceListedAt(0).deviceSpki);
+  state.deviceListedAt(0).deviceSpki.fill(0);
+  assert.equal([state.recoveries[0].credentialId, state.recoveries[0].coseKey], [credentialId, coseKey]);
+  assert.equal([...state.devices.values()][0].key.deviceSpki, spki);
+  assert.equal(state.deviceListedAt(0).deviceSpki, listed);
+  assert.equal([Object.isFrozen(recovery), Object.isFrozen(device), Object.isFrozen(device.key)], [true, true, true]);
+});
+
 test('account key chain: each vector entry decodes, re-encodes to its bytes, and hashes to its hash', async () => {
   for (const vector of vectors.chain) {
     const encoded = b64Decode(vector.envelopeBase64);

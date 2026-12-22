@@ -565,6 +565,9 @@ export class AccountKeyState {
     Object.defineProperty(this, 'accountId', { value: accountId, enumerable: true });
     Object.defineProperty(this, 'level', { value: level, enumerable: true });
     Object.defineProperty(this, INTERNAL, { value: this.#mutators(), enumerable: false });
+    // A state can be shared (the key history reader hands its cached one to every cache hit), so a caller can't add
+    // or replace a member for the next caller; the private fields stay usable (bam.js#49 review).
+    Object.freeze(this);
   }
 
   /** The seq of the last entry. */
@@ -577,14 +580,18 @@ export class AccountKeyState {
     return this.#hashes.at(-1);
   }
 
-  /** The current device keys, by device key fingerprint. */
+  /**
+   * The current device keys, by device key fingerprint. Each call hands out its own copies of the key bytes: a state can
+   * be shared, as the key history reader shares its cached one, so a caller's write must not reach the next caller
+   * (bam.js#49).
+   */
   get devices() {
-    return new Map(this.#devices);
+    return new Map([...this.#devices].map(([fingerprint, device]) => [fingerprint, Object.freeze({ key: copyDevice(device.key), addedSeq: device.addedSeq })]));
   }
 
-  /** The current recovery passkeys. */
+  /** The current recovery passkeys, each with its own copies of the credential id and COSE key (bam.js#49). */
   get recoveries() {
-    return [...this.#recoveries.values()];
+    return [...this.#recoveries.values()].map(copyRecovery);
   }
 
   /** The linked domains, by domain tag. */
@@ -608,7 +615,8 @@ export class AccountKeyState {
 
   /** The device the genesis or add-device entry at seq listed, current or not; null when that entry listed none. */
   deviceListedAt(seq) {
-    return this.#listed.get(Number(seq)) ?? null;
+    const device = this.#listed.get(Number(seq));
+    return device ? copyDevice(device) : null;
   }
 
   /** The hash of the envelope at seq, or null when the chain has no such entry. */
@@ -658,11 +666,23 @@ export class AccountKeyState {
           if (record.deviceFingerprint === fingerprint) record.removal = { reason: 'compromised', compromisedSince: since, removedSeq: record.removal.removedSeq };
         }
       },
+      recoveries: this.#recoveries,
       hasRecovery: (rpTag, credentialId) => this.#recoveries.has(recoveryKey(rpTag, credentialId)),
       addRecovery: (recovery) => this.#recoveries.set(recoveryKey(recovery.rpTag, recovery.credentialId), Object.freeze(recovery)),
       removeRecovery: (rpTag, credentialId) => this.#recoveries.delete(recoveryKey(rpTag, credentialId)),
     };
   }
+}
+
+// A device as a state hands it out: frozen, with its own copies of the key bytes (bam.js#49). A Uint8Array can't be
+// frozen, so a copy per caller is what keeps one caller's write from reaching another.
+function copyDevice(device) {
+  return Object.freeze({ ...device, deviceSpki: new Uint8Array(device.deviceSpki), requestSpki: new Uint8Array(device.requestSpki) });
+}
+
+// A recovery passkey as a state hands it out, with its own copies of the credential id and COSE key (bam.js#49).
+function copyRecovery(recovery) {
+  return Object.freeze({ ...recovery, credentialId: new Uint8Array(recovery.credentialId), coseKey: new Uint8Array(recovery.coseKey) });
 }
 
 // Applies one device-signed entry's rules to the state (AccountKeyFolder in C#). Returns null, or [code, message].
@@ -746,7 +766,8 @@ async function checkPasskey(envelope, entry, state, policy) {
   const rpId = envelope.rpId;
   if (rpId !== entry.signer.rpId) return no(AccountKeyRefusal.BadAssertion, "The envelope's RP id isn't the signer line's RP id.");
   if (!policy.allowsRpId(rpId)) return no(AccountKeyRefusal.RpIdNotAllowed, `The RP id ${rpId} isn't a relying party of this level.`);
-  const listed = state.recoveries.filter((recovery) => same(recovery.credentialId, entry.signer.credentialId));
+  // The private map, not the copying getter: verification shouldn't copy every recovery's keys per passkey entry.
+  const listed = [...state[INTERNAL].recoveries.values()].filter((recovery) => same(recovery.credentialId, entry.signer.credentialId));
   if (listed.length === 0) return no(AccountKeyRefusal.UnknownRecovery, "The signer isn't a listed recovery passkey.");
   const tag = await rpTag(envelope.salt, rpId);
   const recovery = listed.find((candidate) => candidate.rpTag === tag);
