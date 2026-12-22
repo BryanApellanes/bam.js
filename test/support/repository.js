@@ -85,15 +85,25 @@ export function gated() {
   return { fetch, pending, answer: (index, make) => pending[index].resolve(make()) };
 }
 
-/** A clock the tests move by hand, in milliseconds. */
+/**
+ * Two clocks the tests move by hand, in milliseconds: `now` is the wall clock (`read`), `forward` the clock that only
+ * moves forward (`readForward`). Moving `now` alone is setting the system clock, or a machine sleeping while a
+ * monotonic clock stops; `advance(ms)` moves both, as time passing does. A test that moves `forward` back stands in for
+ * a monotonic clock that misbehaves (bam.protocol#280).
+ */
 export function clock() {
-  const time = { now: START };
+  const time = { now: START, forward: 0 };
   time.read = () => time.now;
+  time.readForward = () => time.forward;
+  time.advance = (ms) => {
+    time.now += ms;
+    time.forward += ms;
+  };
   return time;
 }
 
 export function reader(fetch, time = clock(), options = {}, more = {}) {
-  return new KeyHistoryReader({ level: devLevel(), options, fetch, clock: time.read, ...more });
+  return new KeyHistoryReader({ level: devLevel(), options, fetch, clock: time.read, monotonicClock: time.readForward, ...more });
 }
 
 export function readerWithHome(fetch, time = clock(), options = {}, more = {}) {

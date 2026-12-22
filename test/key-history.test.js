@@ -243,12 +243,37 @@ test('key history reader: keeps no ETag that is not an entity tag', async () => 
   assert.equal(repository.seen.map((seen) => seen.ifNoneMatch), [null, null, 'W/"h9"']);
 });
 
-test('key history reader: treats a cache entry from a clock that moved back as stale', async () => {
+test('key history reader: keeps a fresh entry fresh when the wall clock steps back, and no longer (bam.protocol#283)', async () => {
   const time = clock();
   const repository = scripted(json(documentAt(9), '"h9"'), status(304));
   const source = reader(repository.fetch, time);
   await source.lookup(ACCOUNT, 0);
-  time.now -= 10 * MINUTE;
+  time.now -= 48 * 60 * MINUTE;
+  const back = await source.lookup(ACCOUNT, 0);
+  assert.equal([back.kind, back.fromCache, repository.seen.length], ['found', true, 1], 'a step back does not end cacheFor');
+  time.advance(new KeyHistoryReaderOptions().cacheFor);
+  const later = await source.lookup(ACCOUNT, 0);
+  assert.equal([later.kind, repository.seen.length], ['found', 2], 'nor does it stretch it: the repository was asked');
+});
+
+test('key history reader: reports fetchedAt on the wall clock, on a fetch and on a cache hit (bam.protocol#283)', async () => {
+  const time = clock();
+  time.forward = 1234;
+  const source = reader(scripted(json(documentAt(9))).fetch, time);
+  const fetchedNow = await source.lookup(ACCOUNT, 9);
+  const confirmedAt = time.now;
+  time.advance(SECOND);
+  const cached = await source.lookup(ACCOUNT, 9);
+  assert.equal([fetchedNow.fetchedAt, cached.fromCache, cached.fetchedAt], [confirmedAt, true, confirmedAt]);
+});
+
+test('key history reader: treats a cache entry as stale when the forward clock reads earlier (bam.protocol#280)', async () => {
+  // An injected monotonic clock that reads earlier (performance.now never does) leaves the entry's age unknown.
+  const time = clock();
+  const repository = scripted(json(documentAt(9), '"h9"'), status(304));
+  const source = reader(repository.fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  time.forward -= 10 * MINUTE;
   const after = await source.lookup(ACCOUNT, 0);
   assert.equal([after.kind, after.state.headSeq], ['found', 9]);
   assert.equal(repository.seen.length, 2);
@@ -436,7 +461,7 @@ test('key history reader: an unexpected failure reaches every lookup sharing the
   };
   const time = clock();
   const repository = scripted(json(documentAt(7)), json(documentAt(9)));
-  const source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, push });
+  const source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, monotonicClock: time.readForward, push });
   await source.lookup(ACCOUNT, 0);
   time.now += 6 * MINUTE;
   const first = source.lookup(ACCOUNT, 0);
@@ -530,14 +555,27 @@ test('key history reader: never replays a chain that reaches the seq past cacheF
   assert.equal(uncachedRepository.seen.length, 2);
 });
 
-test('key history reader: ends the replay when the clock steps back', async () => {
+test('key history reader: keeps the replay to its interval when the wall clock steps back (bam.protocol#283)', async () => {
+  const time = clock();
+  const repository = scripted(json(documentAt(7)), json(documentAt(7)));
+  const source = reader(repository.fetch, time);
+  await source.lookup(ACCOUNT, 0);
+  time.now -= 60 * MINUTE;
+  await source.lookup(ACCOUNT, 9);
+  assert.equal(repository.seen.length, 1, "the step back didn't end the replay");
+  time.advance(REFETCH_AFTER);
+  await source.lookup(ACCOUNT, 9);
+  assert.equal(repository.seen.length, 2, 'nor stretch it');
+});
+
+test('key history reader: ends the replay when the forward clock reads earlier (bam.protocol#280)', async () => {
   const time = clock();
   const repository = scripted(json(documentAt(7)));
   const source = reader(repository.fetch, time);
   await source.lookup(ACCOUNT, 0);
   await source.lookup(ACCOUNT, 9);
   const beforeStep = repository.seen.length;
-  time.now -= 1;
+  time.forward -= 1;
   await source.lookup(ACCOUNT, 9);
   assert.equal([beforeStep, repository.seen.length], [1, 2]);
 });

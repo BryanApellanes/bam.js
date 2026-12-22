@@ -74,9 +74,8 @@ const DEFAULTS = Object.freeze({
  * - `maximumStaleFor` (1 day): the oldest a cached chain may be and still answer a lookup (bam.protocol#249). When the
  *   repository is down, or a source answers with an older chain than the cached one, a cached chain older than this
  *   makes the lookup unavailable instead, so an outage or a lagging source can't keep a removed device verifying for
- *   longer than this. The age counts from when the repository or the home domain last confirmed the chain (a found
- *   result's `fetchedAt`); a chain confirmed later than the clock now reads (the clock moved back) counts as older
- *   than the limit (bam.protocol#280). null removes the bound, keeping a stale chain for as long as the outage lasts; a verifier
+ *   longer than this. The age counts from when the repository or the home domain last confirmed the chain, as every
+ *   age does (see {@link KeyHistoryReader}): setting the clock back can't make a chain younger (bam.protocol#283). null removes the bound, keeping a stale chain for as long as the outage lasts; a verifier
  *   open to the public should keep one. It must not be shorter than cacheFor;
  * - `relyingParties` (none): the {@link RelyingPartyPolicy} whose passkeys may sign entries at this level
  *   (bam.protocol#251), such as a recovery passkey's settle (bam.protocol#252). null means RelyingPartyPolicy.NONE: a
@@ -132,7 +131,15 @@ export class KeyHistoryReaderOptions {
  *
  * `new KeyHistoryReader({ level, options, fetch, clock, homeDomain, logger, push })`: `level` is a {@link RepositoryLevel},
  * `options` a {@link KeyHistoryReaderOptions} or the plain object to make one from, `fetch` the function to fetch with
- * (the global fetch by default) and `clock` a function giving the time in milliseconds (Date.now by default).
+ * (the global fetch by default) and `clock` a function giving the wall-clock time in milliseconds (Date.now by
+ * default). `monotonicClock` gives the time in milliseconds on a clock that only moves forward (performance.now by
+ * default). Every age (cacheFor, maximumStaleFor, refetchAfter and notFoundFor) is the larger of the time elapsed on
+ * the two clocks, counting from readings of both taken together; a wall clock that reads earlier than it did counts as
+ * no time elapsed (bam.protocol#283). So setting the system clock back neither stretches nor ends any of them,
+ * including after the clock catches up, and a monotonic clock that stops while the machine sleeps can't hold a chain
+ * past its limit either. Setting it forward only makes the reader ask sooner. A `monotonicClock` that reads earlier
+ * than it did, which performance.now never does, leaves the age unknown: nothing is fresh or within a limit, and the
+ * reader asks again (bam.protocol#280).
  * `homeDomain` is the account server's copy (the home domain, whoiam.is), a RepositoryLevel at the same level and
  * another address, serving documents at `keys/{accountId}` like the repository; it is asked only when the repository
  * can't be reached, times out or answers with an error. `logger` is an object with `warn(message)` that gets the
@@ -174,6 +181,7 @@ export class KeyHistoryReader {
   #options;
   #fetch;
   #clock;
+  #monotonicClock;
   #logger;
   #verifierOptions;
   #push;
@@ -182,7 +190,7 @@ export class KeyHistoryReader {
   #inFlight = new Map();
   #asked = new Map();
 
-  constructor({ level, options = {}, fetch: fetchFunction, clock, homeDomain = null, logger, push } = {}) {
+  constructor({ level, options = {}, fetch: fetchFunction, clock, monotonicClock, homeDomain = null, logger, push } = {}) {
     const limits = options instanceof KeyHistoryReaderOptions ? options : new KeyHistoryReaderOptions(options);
     const problem = (isLevel(level) ? level.problem() : 'level is a RepositoryLevel.')
       ?? homeProblem(level, homeDomain)
@@ -196,6 +204,7 @@ export class KeyHistoryReader {
     this.#options = limits;
     this.#fetch = fetchFunction ?? ((...parameters) => globalThis.fetch(...parameters));
     this.#clock = clock ?? (() => Date.now());
+    this.#monotonicClock = monotonicClock ?? (() => performance.now());
     this.#logger = logger ?? { warn: (message) => console.warn(message) };
     this.#verifierOptions = Object.freeze({
       level: level.level, maximumEntries: limits.maximumEntries, relyingParties: limits.relyingParties ?? RelyingPartyPolicy.NONE,
@@ -213,12 +222,18 @@ export class KeyHistoryReader {
     return this.#homeDomain;
   }
 
+  // Now, on both clocks.
+  #now() {
+    return { forward: this.#monotonicClock(), wall: this.#clock() };
+  }
+
   /**
    * Looks an account's chain up. Resolves to one of:
    * - { kind: 'found', chain, state, fromCache, fetchedAt }: a chain that verified (its envelopes, genesis first) and
    *   its {@link AccountKeyState}. It may fall short of minimumHeadSeq when the repository's head is behind. fromCache
    *   is true when it came from the cache rather than this fetch. fetchedAt is when the repository or the home domain
-   *   last confirmed the chain, on the reader's clock: a fetch that served it or a 304 renews it; a cache hit, a
+   *   last confirmed the chain, on the reader's wall clock (`clock`), for messages and logs; no age is measured from it
+   *   (bam.protocol#283): a fetch that served it or a 304 renews it; a cache hit, a
    *   fallback or an older chain served instead keeps it;
    * - { kind: 'notFound' }: the repository has no chain for the account;
    * - { kind: 'refused', code, message }: the repository sent something the reader won't use; code is a
@@ -236,10 +251,10 @@ export class KeyHistoryReader {
   async lookup(accountId, minimumHeadSeq = 0, signal = undefined) {
     const address = this.#level.documentUri(accountId);
     signal?.throwIfAborted();
-    const now = this.#clock();
+    const now = this.#now();
     const cached = this.#cache.get(accountId) ?? null;
-    // A clock that moved back since the fetch makes the entry stale, not fresh for longer.
-    if (cached && cached.state.headSeq >= minimumHeadSeq && within(now, cached.fetchedAt, this.#options.cacheFor)) {
+    // Setting the clock back can't keep the entry fresh for longer (bam.protocol#283).
+    if (cached && cached.state.headSeq >= minimumHeadSeq && within(now, cached.confirmed, this.#options.cacheFor)) {
       return foundIn(cached);
     }
     let shared = this.#inFlight.get(accountId);
@@ -273,7 +288,7 @@ export class KeyHistoryReader {
       }
       if (this.#inFlight.get(accountId) === shared) {
         const outcome = fetched.lookup;
-        this.#remember(accountId, { at: this.#clock(), miss: outcome.kind === 'found' ? null : outcome, behind: fetched.behind });
+        this.#remember(accountId, { at: this.#now(), miss: outcome.kind === 'found' ? null : outcome, behind: fetched.behind });
         this.#inFlight.delete(accountId);
       }
       return fetched.lookup;
@@ -337,7 +352,8 @@ export class KeyHistoryReader {
   #unconfirmed(outcome, message) {
     const stale = this.#options.maximumStaleFor;
     const lookup = outcome.lookup;
-    if (outcome.behind && lookup.kind === 'found' && stale !== null && !within(this.#clock(), lookup.fetchedAt, stale)) {
+    if (outcome.behind && lookup.kind === 'found' && stale !== null && outcome.confirmed !== null
+      && !within(this.#now(), outcome.confirmed, stale)) {
       // Each lookup's fallback then applies the same limit to the chain cached at that moment, and says how old it is.
       return fetched(unavailable(message), true);
     }
@@ -351,7 +367,7 @@ export class KeyHistoryReader {
     signal.throwIfAborted();
     const fromRepository = source === this.#level;
     const who = fromRepository ? 'The repository' : 'The home domain';
-    const now = this.#clock();
+    const now = this.#now();
     const headers = { Accept: 'application/json' };
     if (revalidate?.etag) headers['If-None-Match'] = revalidate.etag;
     let reply;
@@ -381,13 +397,14 @@ export class KeyHistoryReader {
   // #unconfirmed would, without asking again, so a lagging repository costs one request per interval rather than one
   // per lookup (bam.protocol#266); the interval runs from the Behind answer, while the cached chain keeps the time it
   // was last confirmed. After a refusal the same refusal is replayed, and after an error the cached chain is used when
-  // it reaches the seq, as #fallback would. A clock that stepped back ends the replay. null means ask.
+  // it reaches the seq, as #fallback would. The interval is an age like any other (ageOf): setting the clock back
+  // neither ends nor stretches the replay (bam.protocol#283). null means ask.
   #replay(accountId, cached, minimumHeadSeq, now) {
     const asked = this.#asked.get(accountId);
     if (asked === undefined) return null;
-    const age = now - asked.at;
+    const age = ageOf(now, asked.at);
     const interval = asked.miss?.kind === 'notFound' ? this.#options.notFoundFor : this.#options.refetchAfter;
-    if (age < 0 || age >= interval) return null;
+    if (age === null || age >= interval) return null;
     if (asked.miss === null) {
       if (cached !== null && cached.state.headSeq < minimumHeadSeq) {
         // Nothing answered from the cache is older than maximumStaleFor (bam.protocol#279), a seq past the head included.
@@ -409,7 +426,8 @@ export class KeyHistoryReader {
     const longest = Math.max(this.#options.notFoundFor, this.#options.refetchAfter);
     if (longest <= 0) return;
     for (const [key, oldest] of this.#asked) {
-      if (asked.at - oldest.at < longest && this.#asked.size < this.#options.maximumCachedAccounts) break;
+      const age = ageOf(asked.at, oldest.at);
+      if (age !== null && age < longest && this.#asked.size < this.#options.maximumCachedAccounts) break;
       this.#asked.delete(key);
     }
     this.#asked.set(accountId, asked);
@@ -546,11 +564,11 @@ export class KeyHistoryReader {
       case AccountKeyPushResult.Settled:
       case AccountKeyPushResult.AlreadyHeld: {
         const kept = judged.result === AccountKeyPushResult.AlreadyHeld ? (etag ?? current?.etag ?? null) : etag;
-        this.#store(accountId, current, { chain: result.chain, state: result.state, etag: kept, fetchedAt: now, bytes: bytesOf(result.chain) });
-        return fetched(found(result.chain, result.state, result.fromCache, now));
+        this.#store(accountId, current, { chain: result.chain, state: result.state, etag: kept, confirmed: now, bytes: bytesOf(result.chain) });
+        return fetched(found(result.chain, result.state, result.fromCache, now.wall));
       }
       case AccountKeyPushResult.Behind:
-        return fetched(foundIn(current), true);
+        return fetched(foundIn(current), true, current.confirmed);
       case AccountKeyPushResult.Fork:
         return fetched(refused(LookupRefusal.Rewound,
           `The chain forks from the one already verified (head ${current.state.headSeq}) at seq ${judged.forkSeq}, and no settle decides it.`));
@@ -580,7 +598,7 @@ export class KeyHistoryReader {
       if (verified.verified) {
         this.#logger.warn(`The cached chain for account ${accountId} no longer verifies at seq ${refusal.seq} (${refusal.code}); `
           + `it is cut back to the ${refusal.seq} entries before it.`);
-        return { chain: prefix, state: verified.state, etag: null, fetchedAt: cached.fetchedAt, bytes: bytesOf(prefix) };
+        return { chain: prefix, state: verified.state, etag: null, confirmed: cached.confirmed, bytes: bytesOf(prefix) };
       }
     }
     this.#logger.warn(`The cached chain for account ${accountId} no longer verifies at seq ${refusal.seq} (${refusal.code}), and no part of it does; `
@@ -626,7 +644,7 @@ export class KeyHistoryReader {
   // Answers a lookup no source could, from the chain cached now (another account's fetch may have evicted it, or this
   // account's changed it) when it reaches the seq asked for.
   #fallback(accountId, minimumHeadSeq, message) {
-    return this.#usable(this.#cache.get(accountId) ?? null, minimumHeadSeq, message, this.#clock());
+    return this.#usable(this.#cache.get(accountId) ?? null, minimumHeadSeq, message, this.#now());
   }
 
   // A cached chain standing in for a source that couldn't answer: used when it reaches the seq and the repository or
@@ -640,8 +658,8 @@ export class KeyHistoryReader {
   // with `message` saying why the cache is answering.
   #confirmedWithin(cached, message, now) {
     const stale = this.#options.maximumStaleFor;
-    if (stale !== null && !within(now, cached.fetchedAt, stale)) {
-      return unavailable(`${message} The cached chain was last confirmed ${confirmed(now, cached.fetchedAt)}, not within maximumStaleFor (${stale} ms).`);
+    if (stale !== null && !within(now, cached.confirmed, stale)) {
+      return unavailable(`${message} The cached chain was last confirmed ${confirmedAgo(now, cached.confirmed)}, not within maximumStaleFor (${stale} ms).`);
     }
     return foundIn(cached);
   }
@@ -657,7 +675,7 @@ export class KeyHistoryReader {
     while (this.#cache.size > 0
       && (this.#cache.size >= this.#options.maximumCachedAccounts || this.#cachedBytes + entry.bytes > this.#options.maximumCachedBytes)) {
       let oldest = null;
-      for (const [key, value] of this.#cache) if (oldest === null || value.fetchedAt < oldest[1].fetchedAt) oldest = [key, value];
+      for (const [key, value] of this.#cache) if (oldest === null || value.confirmed.forward < oldest[1].confirmed.forward) oldest = [key, value];
       this.#cache.delete(oldest[0]);
       this.#cachedBytes -= oldest[1].bytes;
     }
@@ -696,20 +714,34 @@ function entityTag(value) {
   return ETAG.test(trimmed) ? trimmed : null;
 }
 
-function fetched(lookup, behind = false) {
-  return { lookup, behind };
+// One fetch's answer, whether it was the cached chain answering for a source that served an older one, and, then, when
+// that chain was last confirmed.
+function fetched(lookup, behind = false, confirmed = null) {
+  return { lookup, behind, confirmed };
 }
 
-// Whether something confirmed at `at` is younger than `limit` at `now`. A time later than `now` means the clock moved back,
-// so the age is unknown and it is within no limit: a cached chain is then neither fresh nor within maximumStaleFor
+// How long ago `at` was, at `now`, both read on the two clocks ({ forward, wall }): the larger of the time elapsed on
+// each, where a wall clock that reads earlier than it did at `at` counts as no time elapsed (bam.protocol#283). Setting
+// the clock back then can't make anything younger, and a monotonic clock that stopped while the machine slept can't
+// either. null when the forward clock reads earlier than it did, which performance.now never does: the age is unknown
 // (bam.protocol#280).
-function within(now, at, limit) {
-  return at <= now && now - at < limit;
+function ageOf(now, at) {
+  const forward = now.forward - at.forward;
+  if (forward < 0) return null;
+  return Math.max(forward, now.wall - at.wall, 0);
 }
 
-// When a cached chain was confirmed, for a message: how long ago, or that the clock now reads earlier than that.
-function confirmed(now, at) {
-  return at > now ? "at a time later than the reader's clock now reads (the clock moved back), so its age is unknown" : `${now - at} ms ago`;
+// Whether something confirmed at `at` is younger than `limit` at `now`. An unknown age is within no limit: a cached
+// chain is then neither fresh nor within maximumStaleFor.
+function within(now, at, limit) {
+  const age = ageOf(now, at);
+  return age !== null && age < limit;
+}
+
+// When a cached chain was confirmed, for a message: how long ago, or that its age is unknown.
+function confirmedAgo(now, at) {
+  const age = ageOf(now, at);
+  return age === null ? "at a time later than the reader's clock now reads (the clock moved back), so its age is unknown" : `${age} ms ago`;
 }
 
 // Every found result is made here, with its own copy of the envelopes: the cached chain is re-verified from its bytes
@@ -720,7 +752,7 @@ function found(chain, state, fromCache, fetchedAt) {
 }
 
 function foundIn(cached) {
-  return found(cached.chain, cached.state, true, cached.fetchedAt);
+  return found(cached.chain, cached.state, true, cached.confirmed.wall);
 }
 
 // A refused, unavailable or not-found answer is remembered and replayed to later lookups, and joined lookups share
