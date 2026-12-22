@@ -408,10 +408,10 @@ export class KeyHistoryReader {
     if (asked.miss === null) {
       if (cached !== null && cached.state.headSeq < minimumHeadSeq) {
         // Nothing answered from the cache is older than maximumStaleFor (bam.protocol#279), a seq past the head included.
-        if (asked.behind) return this.#confirmedWithin(cached, `An older chain than the one held was served ${age} ms ago.`, now);
-        return this.#confirmedWithin(cached, `The repository was asked about the account ${age} ms ago.`, now);
+        if (asked.behind) return this.#confirmedWithin(cached, `An older chain than the one held was served ${Math.round(age)} ms ago.`, now);
+        return this.#confirmedWithin(cached, `The repository was asked about the account ${Math.round(age)} ms ago.`, now);
       }
-      if (asked.behind) return this.#usable(cached, minimumHeadSeq, `An older chain than the one held was served ${age} ms ago.`, now);
+      if (asked.behind) return this.#usable(cached, minimumHeadSeq, `An older chain than the one held was served ${Math.round(age)} ms ago.`, now);
       return null;
     }
     if (asked.miss.kind === 'unavailable') return this.#usable(cached, minimumHeadSeq, asked.miss.message, now);
@@ -741,7 +741,7 @@ function within(now, at, limit) {
 // When a cached chain was confirmed, for a message: how long ago, or that its age is unknown.
 function confirmedAgo(now, at) {
   const age = ageOf(now, at);
-  return age === null ? "at a time later than the reader's clock now reads (the clock moved back), so its age is unknown" : `${age} ms ago`;
+  return age === null ? "at a time later than the reader's clock now reads (the clock moved back), so its age is unknown" : `${Math.round(age)} ms ago`;
 }
 
 // Every found result is made here, with its own copy of the envelopes: the cached chain is re-verified from its bytes
