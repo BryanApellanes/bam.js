@@ -352,8 +352,8 @@ export class KeyHistoryReader {
   #unconfirmed(outcome, message) {
     const stale = this.#options.maximumStaleFor;
     const lookup = outcome.lookup;
-    if (outcome.behind && lookup.kind === 'found' && stale !== null && outcome.confirmed !== null
-      && !within(this.#now(), outcome.confirmed, stale)) {
+    // A Behind answer without the time its chain was confirmed has an unknown age, so it is held back (bam.js#53).
+    if (outcome.behind && lookup.kind === 'found' && stale !== null && !within(this.#now(), outcome.confirmed, stale)) {
       // Each lookup's fallback then applies the same limit to the chain cached at that moment, and says how old it is.
       return fetched(unavailable(message), true);
     }
@@ -726,9 +726,13 @@ function fetched(lookup, behind = false, confirmed = null) {
 // either. null when the forward clock reads earlier than it did, which performance.now never does: the age is unknown
 // (bam.protocol#280).
 function ageOf(now, at) {
+  if (at === null || at === undefined) return null;
   const forward = now.forward - at.forward;
-  if (forward < 0) return null;
-  return Math.max(forward, now.wall - at.wall, 0);
+  const wall = now.wall - at.wall;
+  // A reading that isn't a finite number (NaN from an injected clock) is no reading: the age is unknown, so nothing is
+  // fresh, within a limit or replayed, and the reader asks again (bam.js#53).
+  if (!Number.isFinite(forward) || !Number.isFinite(wall) || forward < 0) return null;
+  return Math.max(forward, wall, 0);
 }
 
 // Whether something confirmed at `at` is younger than `limit` at `now`. An unknown age is within no limit: a cached

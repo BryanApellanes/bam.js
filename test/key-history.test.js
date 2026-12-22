@@ -568,6 +568,30 @@ test('key history reader: keeps the replay to its interval when the wall clock s
   assert.equal(repository.seen.length, 2, 'nor stretch it');
 });
 
+test('key history reader: asks again, rather than replaying for ever, when a clock reads NaN (bam.js#53)', async () => {
+  for (const reading of ['forward', 'now']) {
+    const time = clock();
+    const repository = scripted(status(404), json(documentAt(9)));
+    const source = reader(repository.fetch, time);
+    const missing = await source.lookup(ACCOUNT, 0);
+    time[reading] = Number.NaN;
+    const after = await source.lookup(ACCOUNT, 0);
+    assert.equal([reading, missing.kind, after.kind, repository.seen.length], [reading, 'notFound', 'found', 2]);
+  }
+});
+
+test('key history reader: treats a cached chain as stale, not fresh, when a clock reads NaN (bam.js#53)', async () => {
+  for (const reading of ['forward', 'now']) {
+    const time = clock();
+    const repository = scripted(json(documentAt(9), '"h9"'), status(304));
+    const source = reader(repository.fetch, time);
+    await source.lookup(ACCOUNT, 0);
+    time[reading] = Number.NaN;
+    await source.lookup(ACCOUNT, 0);
+    assert.equal([reading, repository.seen.length], [reading, 2]);
+  }
+});
+
 test('key history reader: ends the replay when the forward clock reads earlier (bam.protocol#280)', async () => {
   const time = clock();
   const repository = scripted(json(documentAt(7)));
