@@ -324,6 +324,46 @@ test("key history reader: a caller's write into a found state's key bytes never 
   assert.ok(hit.state.deviceListedAt(0).deviceSpki.some((byte) => byte !== 0));
 });
 
+test("key history reader: a caller can't write into a joined or replayed refusal, chainRefusal included (bam.js#49 review)", async () => {
+  const item = vectors.refusedDocuments.find((entry) => entry.name === 'an entry is left out');
+  const repository = gated();
+  const source = reader(repository.fetch, clock());
+  const asking = source.lookup(ACCOUNT, 0);
+  const joining = source.lookup(ACCOUNT, 0);
+  await settle();
+  repository.answer(0, json(item.documentJson));
+  const [asked, joined] = [await asking, await joining];
+  const replayed = await source.lookup(ACCOUNT, 0);
+  assert.equal(repository.pending.length, 1, 'the refusal was replayed, not fetched again');
+  assert.equal(asked.code, LookupRefusal.Unverified, JSON.stringify(asked));
+  for (const result of [asked, joined, replayed]) {
+    assert.throws(() => { result.kind = 'found'; }, TypeError);
+    assert.throws(() => { result.message = 'edited by caller'; }, TypeError);
+    assert.throws(() => { result.chainRefusal.code = 'edited'; }, TypeError);
+  }
+  const after = await source.lookup(ACCOUNT, 0);
+  assert.equal([after.kind, after.code, after.chainRefusal.code], ['refused', LookupRefusal.Unverified, 'SeqOutOfOrder']);
+  assert.ok(!after.message.includes('edited'), after.message);
+});
+
+test("key history reader: a replayed 404 can't be turned into a found answer (bam.js#49 review)", async () => {
+  const source = reader(scripted(status(404)).fetch, clock());
+  const first = await source.lookup(ACCOUNT, 0);
+  assert.equal(first.kind, 'notFound');
+  assert.throws(() => { first.kind = 'found'; }, TypeError);
+  const replayed = await source.lookup(ACCOUNT, 0);
+  assert.equal(replayed.kind, 'notFound');
+});
+
+test("account key state: a caller can't add or replace a member on a shared state (bam.js#49 review)", async () => {
+  const source = reader(scripted(json(documentAt(9))).fetch, clock());
+  const first = await source.lookup(ACCOUNT, 0);
+  assert.throws(() => { first.state.keyStatusAt = () => ({ kind: 'current' }); }, TypeError);
+  assert.throws(() => { first.state.extra = 1; }, TypeError);
+  const hit = await source.lookup(ACCOUNT, 0);
+  assert.equal(hit.state.keyStatusAt('0'.repeat(64)).kind, 'unknown');
+});
+
 test('key history reader: lookups that join one fetch each get their own result (bam.js#49)', async () => {
   const repository = gated();
   const source = reader(repository.fetch, clock());

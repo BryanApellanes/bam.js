@@ -250,8 +250,9 @@ export class KeyHistoryReader {
     }
     const outcome = await this.#join(shared, signal);
     if (outcome.kind === 'unavailable') return this.#fallback(accountId, minimumHeadSeq, outcome.message);
-    // Every lookup that joined the fetch gets its own result, as a cache hit does (bam.js#49).
-    return outcome.kind === 'found' ? found(outcome.chain, outcome.state, outcome.fromCache, outcome.fetchedAt) : { ...outcome };
+    // Every lookup that joined the fetch gets its own found result, as a cache hit does; every other answer is frozen
+    // where it is made (bam.js#49).
+    return outcome.kind === 'found' ? found(outcome.chain, outcome.state, outcome.fromCache, outcome.fetchedAt) : outcome;
   }
 
   // Starts the one fetch the lookups for an account share. When it ends, its answer is remembered and the in-flight
@@ -364,7 +365,7 @@ export class KeyHistoryReader {
     if (reply.tooLarge) return fetched(refused(LookupRefusal.TooLarge, `The document is over ${this.#options.maximumDocumentBytes} bytes.`));
     if (reply.status === 304 && revalidate) return this.#settle(accountId, foundIn(revalidate), revalidate.etag, now);
     // The cached chain stays as the rewind anchor: an honest repository keeps every chain it accepted.
-    if (reply.status === 404) return fetched({ kind: 'notFound' });
+    if (reply.status === 404) return fetched(NOT_FOUND);
     if (reply.status !== 200) return fetched(unavailable(`${who} answered ${reply.status} for ${address}.`));
     const checked = await this.#check(accountId, reply.body);
     if (checked.kind === 'found') return this.#settle(accountId, checked, fromRepository ? reply.etag : null, now);
@@ -722,16 +723,21 @@ function foundIn(cached) {
   return found(cached.chain, cached.state, true, cached.fetchedAt);
 }
 
+// A refused, unavailable or not-found answer is remembered and replayed to later lookups, and joined lookups share
+// it, so it is frozen where it is made: a caller's write can't reach the next caller (bam.js#49 review). A found
+// result is made per caller by found().
+const NOT_FOUND = Object.freeze({ kind: 'notFound' });
+
 function refused(code, message) {
-  return { kind: 'refused', code, message };
+  return Object.freeze({ kind: 'refused', code, message });
 }
 
 function unverified(refusal, message) {
-  return { ...refused(LookupRefusal.Unverified, message), chainRefusal: { code: refusal.code, seq: refusal.seq } };
+  return Object.freeze({ ...refused(LookupRefusal.Unverified, message), chainRefusal: Object.freeze({ code: refusal.code, seq: refusal.seq }) });
 }
 
 function unavailable(message) {
-  return { kind: 'unavailable', message };
+  return Object.freeze({ kind: 'unavailable', message });
 }
 
 function bytesOf(chain) {

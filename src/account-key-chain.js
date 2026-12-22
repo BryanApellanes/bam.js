@@ -565,6 +565,9 @@ export class AccountKeyState {
     Object.defineProperty(this, 'accountId', { value: accountId, enumerable: true });
     Object.defineProperty(this, 'level', { value: level, enumerable: true });
     Object.defineProperty(this, INTERNAL, { value: this.#mutators(), enumerable: false });
+    // A state can be shared (the key history reader hands its cached one to every cache hit), so a caller can't add
+    // or replace a member for the next caller; the private fields stay usable (bam.js#49 review).
+    Object.freeze(this);
   }
 
   /** The seq of the last entry. */
@@ -663,6 +666,7 @@ export class AccountKeyState {
           if (record.deviceFingerprint === fingerprint) record.removal = { reason: 'compromised', compromisedSince: since, removedSeq: record.removal.removedSeq };
         }
       },
+      recoveries: this.#recoveries,
       hasRecovery: (rpTag, credentialId) => this.#recoveries.has(recoveryKey(rpTag, credentialId)),
       addRecovery: (recovery) => this.#recoveries.set(recoveryKey(recovery.rpTag, recovery.credentialId), Object.freeze(recovery)),
       removeRecovery: (rpTag, credentialId) => this.#recoveries.delete(recoveryKey(rpTag, credentialId)),
@@ -762,7 +766,8 @@ async function checkPasskey(envelope, entry, state, policy) {
   const rpId = envelope.rpId;
   if (rpId !== entry.signer.rpId) return no(AccountKeyRefusal.BadAssertion, "The envelope's RP id isn't the signer line's RP id.");
   if (!policy.allowsRpId(rpId)) return no(AccountKeyRefusal.RpIdNotAllowed, `The RP id ${rpId} isn't a relying party of this level.`);
-  const listed = state.recoveries.filter((recovery) => same(recovery.credentialId, entry.signer.credentialId));
+  // The private map, not the copying getter: verification shouldn't copy every recovery's keys per passkey entry.
+  const listed = [...state[INTERNAL].recoveries.values()].filter((recovery) => same(recovery.credentialId, entry.signer.credentialId));
   if (listed.length === 0) return no(AccountKeyRefusal.UnknownRecovery, "The signer isn't a listed recovery passkey.");
   const tag = await rpTag(envelope.salt, rpId);
   const recovery = listed.find((candidate) => candidate.rpTag === tag);
