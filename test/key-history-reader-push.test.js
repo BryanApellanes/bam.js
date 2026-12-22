@@ -168,7 +168,7 @@ function heldReader(fetch, time, options = {}) {
       return real.judge(accepted, pushed);
     },
   };
-  held.source = new KeyHistoryReader({ level: devLevel(), options, fetch, clock: time.read, push });
+  held.source = new KeyHistoryReader({ level: devLevel(), options, fetch, clock: time.read, monotonicClock: time.readForward, push });
   return held;
 }
 
@@ -264,7 +264,7 @@ test('key history reader push: answers unavailable and keeps the cache when the 
       return raising ? Promise.reject(new RangeError("The accepted chain doesn't verify.")) : real.judge(accepted, pushed);
     },
   };
-  const source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, push });
+  const source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, monotonicClock: time.readForward, push });
   await source.lookup(ACCOUNT, 0);
   time.now += 6 * MINUTE;
   raising = true;
@@ -320,7 +320,7 @@ test('key history reader push: gives up after four judgements when the cached en
       return real.judge(accepted, pushed);
     },
   };
-  source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, push });
+  source = new KeyHistoryReader({ level: devLevel(), fetch: repository.fetch, clock: time.read, monotonicClock: time.readForward, push });
   await source.lookup(ACCOUNT, 0);
   time.now += 6 * MINUTE;
   for (let i = 0; i < 4; i++) {
@@ -345,14 +345,45 @@ test('key history reader push: gives up after four judgements when the cached en
 // ---------------------------------------------------------------------------------------------------------------
 // Renewing
 
+test('key history reader push: holds the chain to the real elapsed time after the clock moves back and catches up (bam.protocol#283)', async () => {
+  // The wall clock is set back two days, then 48h10m really pass, so it reads ten minutes past the fetch.
+  const time = clock();
+  let up = true;
+  const repository = routed(() => (up ? json(documentAt(9)) : status(503)));
+  const source = reader(repository.fetch, time, { maximumStaleFor: 24 * 60 * MINUTE });
+  await source.lookup(ACCOUNT, 9);
+  up = false;
+  time.now -= 48 * 60 * MINUTE;
+  time.advance(48 * 60 * MINUTE + 10 * MINUTE);
+  const caughtUp = await source.lookup(ACCOUNT, 9);
+  assert.equal(caughtUp.kind, 'unavailable', JSON.stringify(caughtUp));
+  assert.ok(caughtUp.message.includes(`${(48 * 60 + 10) * MINUTE} ms ago`), caughtUp.message);
+});
+
+test('key history reader push: goes stale when the monotonic clock stops while the machine sleeps (bam.protocol#283)', async () => {
+  // Only the wall clock moves: two hours of sleep.
+  const time = clock();
+  let up = true;
+  const repository = routed(() => (up ? json(documentAt(9)) : status(503)));
+  const source = reader(repository.fetch, time, { maximumStaleFor: 60 * MINUTE });
+  await source.lookup(ACCOUNT, 9);
+  up = false;
+  time.now += 2 * 60 * MINUTE;
+  const slept = await source.lookup(ACCOUNT, 9);
+  assert.equal(slept.kind, 'unavailable', JSON.stringify(slept));
+  assert.ok(slept.message.includes(`${2 * 60 * MINUTE} ms ago`), slept.message);
+  assert.equal(repository.seen.length, 2, 'past cacheFor on the wall clock, the repository was asked');
+});
+
 test('key history reader push: treats a chain confirmed after now as stale (bam.protocol#280)', async () => {
+  // The forward clock reads earlier than at the fetch (an injected clock; performance.now never does).
   const time = clock();
   let up = true;
   const repository = routed(() => (up ? json(documentAt(9)) : status(503)));
   const source = reader(repository.fetch, time, { maximumStaleFor: 3600000 });
   await source.lookup(ACCOUNT, 9);
   up = false;
-  time.now -= 48 * 3600000;
+  time.forward -= 48 * 3600000;
   const back = await source.lookup(ACCOUNT, 9);
   assert.equal(back.kind, 'unavailable', JSON.stringify(back));
   assert.ok(back.message.includes('maximumStaleFor'), back.message);
@@ -365,7 +396,7 @@ test("key history reader push: holds a lagging repository's older chain to maxim
   const repository = scripted(json(documentAt(9)), json(documentAt(7)));
   const source = reader(repository.fetch, time, { maximumStaleFor: 60 * MINUTE });
   await source.lookup(ACCOUNT, 9);
-  time.now -= 48 * 60 * MINUTE;
+  time.forward -= 48 * 60 * MINUTE;
   const back = await source.lookup(ACCOUNT, 9);
   assert.equal(back.kind, 'unavailable', JSON.stringify(back));
   assert.ok(back.message.includes('clock moved back'), back.message);
