@@ -391,6 +391,26 @@ test('key history reader push: treats a chain confirmed after now as stale (bam.
   assert.equal(repository.seen.length, 2, 'a chain confirmed after now is not fresh, so the repository was asked');
 });
 
+test('key history reader push: says a clock read no number when a reading is not finite (bam.py#38)', async () => {
+  for (const reading of ['forward', 'now']) {
+    for (const value of [NaN, Infinity]) {
+      const time = clock();
+      let up = true;
+      const repository = routed(() => (up ? json(documentAt(9)) : status(503)));
+      const source = reader(repository.fetch, time, { maximumStaleFor: 3600000 });
+      await source.lookup(ACCOUNT, 9);
+      up = false;
+      time[reading] = value;
+      const unmeasured = await source.lookup(ACCOUNT, 9);
+      const label = `${reading}=${value}`;
+      assert.equal(unmeasured.kind, 'unavailable', `${label}: ${JSON.stringify(unmeasured)}`);
+      assert.ok(unmeasured.message.includes('maximumStaleFor'), `${label}: ${unmeasured.message}`);
+      assert.ok(unmeasured.message.includes('read no number'), `${label}: ${unmeasured.message}`);
+      assert.equal(repository.seen.length, 2, `${label}: an unmeasurable age is not fresh, so the repository was asked`);
+    }
+  }
+});
+
 test("key history reader push: holds a lagging repository's older chain to maximumStaleFor when the clock moved back (bam.protocol#280)", async () => {
   const time = clock();
   const repository = scripted(json(documentAt(9)), json(documentAt(7)));
