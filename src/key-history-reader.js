@@ -723,14 +723,15 @@ function fetched(lookup, behind = false, confirmed = null) {
 // How long ago `at` was, at `now`, both read on the two clocks ({ forward, wall }): the larger of the time elapsed on
 // each, where a wall clock that reads earlier than it did at `at` counts as no time elapsed (bam.protocol#283). Setting
 // the clock back then can't make anything younger, and a monotonic clock that stopped while the machine slept can't
-// either. null when the forward clock reads earlier than it did, which performance.now never does: the age is unknown
-// (bam.protocol#280).
+// either. null when the age can't be measured: `at` is missing, a reading isn't a finite number (NaN, Infinity or
+// -Infinity from an injected clock), or the forward clock reads earlier than it did, which performance.now never does
+// (bam.protocol#280, bam.py#38).
 function ageOf(now, at) {
   if (at === null || at === undefined) return null;
   const forward = now.forward - at.forward;
   const wall = now.wall - at.wall;
-  // A reading that isn't a finite number (NaN from an injected clock) is no reading: the age is unknown, so nothing is
-  // fresh, within a limit or replayed, and the reader asks again (bam.js#53).
+  // A reading that isn't a finite number (NaN or Infinity from an injected clock) is no reading: the age is unknown, so
+  // nothing is fresh, within a limit or replayed, and the reader asks again (bam.js#53).
   if (!Number.isFinite(forward) || !Number.isFinite(wall) || forward < 0) return null;
   return Math.max(forward, wall, 0);
 }
