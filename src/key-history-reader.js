@@ -280,15 +280,19 @@ export class KeyHistoryReader {
     this.#inFlight.set(accountId, shared);
     shared.promise = (async () => {
       let fetched;
+      let asked;
       try {
         fetched = await this.#ask(accountId, address, cached, controller.signal);
+        const outcome = fetched.lookup;
+        // The answer's time is read here, so an injected clock that throws is a failed fetch: the slot is cleared and the
+        // next lookup asks again, rather than every later lookup rejecting with the same error (bam.py#39).
+        asked = { at: this.#now(), miss: outcome.kind === 'found' ? null : outcome, behind: fetched.behind };
       } catch (error) {
         if (this.#inFlight.get(accountId) === shared) this.#inFlight.delete(accountId);
         throw error;
       }
       if (this.#inFlight.get(accountId) === shared) {
-        const outcome = fetched.lookup;
-        this.#remember(accountId, { at: this.#now(), miss: outcome.kind === 'found' ? null : outcome, behind: fetched.behind });
+        this.#remember(accountId, asked);
         this.#inFlight.delete(accountId);
       }
       return fetched.lookup;
