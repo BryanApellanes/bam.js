@@ -13,9 +13,13 @@ Bodies are not encrypted by this library. Use HTTPS.
 
 ## Install
 
-Not on npm yet. From a checkout:
+The npm package is `bam-protocol` (not published yet). From a checkout:
 
     npm install /path/to/bam.js
+
+The package is named `bam-protocol`, not `bam.js`, to match the Python library: pypi.org refused `bam.py` as too
+close to the existing `bampy`, and npm already has `bamjs` (bam.js#40, bam.py#10). The repository keeps its name,
+and you import from `bam-protocol`, `bam-protocol/browser` and `bam-protocol/node`.
 
 It has no dependencies. It needs WebCrypto and `fetch`: a current browser, or Node 22 or later. It is
 ES modules only.
@@ -23,8 +27,8 @@ ES modules only.
 ## A complete call, in the browser
 
 ```js
-import { ActorClient } from 'bam.js';
-import { openIndexedDbActorKeyStore } from 'bam.js/browser';
+import { ActorClient } from 'bam-protocol';
+import { openIndexedDbActorKeyStore } from 'bam-protocol/browser';
 
 const keys = await openIndexedDbActorKeyStore();   // made the first time, kept in IndexedDB
 const client = new ActorClient(
@@ -44,7 +48,7 @@ const result = await client.invoke('Sample.Greeter+Greet, Sample', { name: 'Ada'
 In Node, the only difference is where the key lives:
 
 ```js
-import { openFileActorKeyStore } from 'bam.js/node';
+import { openFileActorKeyStore } from 'bam-protocol/node';
 
 const keys = await openFileActorKeyStore('~/.bam/api.example.com.pem');   // one key per host
 ```
@@ -125,7 +129,7 @@ C# `ContentSignatureVerifier`:
    (`CertificateRefused` with its code).
 
 ```js
-import { verifyInline, utf8 } from 'bam.js';
+import { verifyInline, utf8 } from 'bam-protocol';
 
 const result = await verifyInline(utf8(postText), rules); // rules: the SKIP rules, or RULES_NOT_PORTED
 if (result === null) console.log('no signature line');
@@ -167,7 +171,7 @@ for it (bam.protocol's `spec/account-key-chain.md`). A key repository publishes 
 `KeyHistoryReader` checks every document from genesis before it hands you a chain.
 
 ```js
-import { KeyHistoryReader, RepositoryLevel } from 'bam.js';
+import { KeyHistoryReader, RepositoryLevel } from 'bam-protocol';
 
 const reader = new KeyHistoryReader({
   level: new RepositoryLevel({ level: 'dev', baseUri: 'https://dev.keys.example/' }),
@@ -250,7 +254,7 @@ entry that decides a fork, bam.protocol#252). Its signature is a WebAuthn assert
 only accepts one for a relying party you name, from one of that party's origins:
 
 ```js
-import { RelyingPartyPolicy, verifyAccountKeyChain } from 'bam.js';
+import { RelyingPartyPolicy, verifyAccountKeyChain } from 'bam-protocol';
 
 const relyingParties = RelyingPartyPolicy.forLevel('dev', [
   { rpId: 'whoiam.is', origins: ['https://dev.whoiam.is'] },
@@ -275,7 +279,7 @@ A domain that holds an accepted chain judges each chain pushed to it with `Accou
 (bam.protocol#252), using the same options as its verifier:
 
 ```js
-import { AccountKeyChainPush, AccountKeyPushResult } from 'bam.js';
+import { AccountKeyChainPush, AccountKeyPushResult } from 'bam-protocol';
 
 const judge = new AccountKeyChainPush({ level: 'dev', relyingParties });
 const result = await judge.judge(acceptedEnvelopes, pushedEnvelopes);
