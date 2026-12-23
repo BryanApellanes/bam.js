@@ -742,10 +742,11 @@ function within(now, at, limit) {
   return age !== null && age < limit;
 }
 
-// When a cached chain was confirmed, for a message: how long ago, or that its age is unknown.
+// When a cached chain was confirmed, for a message: how long ago, or that its age is unknown, because a clock moved back
+// or read a value that isn't a finite number (see ageOf). The message names every cause (bam.py#38).
 function confirmedAgo(now, at) {
   const age = ageOf(now, at);
-  return age === null ? "at a time later than the reader's clock now reads (the clock moved back), so its age is unknown" : `${Math.round(age)} ms ago`;
+  return age === null ? "at a time the reader can't measure an age from (a clock moved back or read no number), so its age is unknown" : `${Math.round(age)} ms ago`;
 }
 
 // Every found result is made here, with its own copy of the envelopes: the cached chain is re-verified from its bytes
