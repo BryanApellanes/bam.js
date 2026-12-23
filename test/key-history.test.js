@@ -447,6 +447,35 @@ test('key history reader: each lookup falls back for its own seq when a shared f
   assert.equal(repository.pending.length, 2);
 });
 
+test('key history reader: a clock that throws as the answer is timed fails the shared fetch, and the next lookup asks again (bam.py#39)', async () => {
+  const time = clock();
+  let throwNext = null;
+  const readForward = () => {
+    const error = throwNext;
+    throwNext = null;
+    if (error) throw error;
+    return time.forward;
+  };
+  const repository = gated();
+  const source = reader(repository.fetch, time, {}, { monotonicClock: readForward });
+  const first = source.lookup(ACCOUNT, 0);
+  await settle();
+  const second = source.lookup(ACCOUNT, 0);
+  await settle();
+  // Nothing reads the clock between the request and the answer's time, so the next reading is that one.
+  throwNext = new Error('the clock broke');
+  repository.answer(0, json(documentAt(9)));
+  await assert.rejects(first, /the clock broke/);
+  await assert.rejects(second, /the clock broke/);
+  // The fetch cached the verified chain before the clock threw, so ask past its head: a lookup that still joined the
+  // failed fetch's slot would reject with the same error instead of asking.
+  const third = source.lookup(ACCOUNT, 10);
+  await settle();
+  assert.equal(repository.pending.length, 2, 'the next lookup asked again');
+  repository.answer(1, json(documentAt(9)));
+  assert.ok((await third).kind, 'the next lookup settles with an answer');
+});
+
 test('key history reader: an unexpected failure reaches every lookup sharing the fetch, and the next lookup asks again', async () => {
   let failing = true;
   const real = new AccountKeyChainPush({ level: 'dev', maximumEntries: 1024 });
