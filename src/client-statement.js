@@ -165,12 +165,14 @@ function received(body) {
  * 1. The signature verifies with a pinned key: one of hostKeys whose fingerprint is in pins.
  * 2. The audience equals the origin the client was configured with.
  * 3. The service and language equal what was asked for. When expectedList is given, a different list is refused;
- *    otherwise the list is reported in the result, and so is a change from the list last accepted
- *    (listChange: {previous, current}).
+ *    otherwise the list is reported in the result, and so is a change from the list last accepted for the same
+ *    audience, service and language (listChange: {from, to}). A change is never refused; check 6 starts fresh for a
+ *    list not seen before.
  * 4. The body hash equals the SHA-256 of the bytes received (and, for json, the description hash equals it too).
  * 5. The signing time is no more than FUTURE_LIMIT_SECONDS ahead of clock(). Such a statement is never remembered.
  * 6. The signing time is not older than the newest statement accepted for the same audience, service, language and
- *    list, unless it signs the same body.
+ *    list, unless it signs the same body. An equal time is accepted. A statement refused for any reason is never
+ *    remembered.
  *
  * body is the bytes received, never re-serialized. hostKeys are SubjectPublicKeyInfo bytes or PEM text (readHostKeys
  * reads them from /actor/server-key); pins are the fingerprints the operator gave. Nothing is pinned on first use.
@@ -287,7 +289,7 @@ export async function verifyClientStatement({
     service,
     language,
     list,
-    listChange: previous !== null && previous !== list ? Object.freeze({ previous, current: list }) : null,
+    listChange: previous !== null && previous !== list ? Object.freeze({ from: previous, to: list }) : null,
     signedAt,
     bodyHash,
     descriptionHash,

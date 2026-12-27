@@ -131,7 +131,9 @@ console.log(serviceClientInfo(sample).list);        // whose list this is, such 
 const order = await sample.GetOrder(9007199254740993n);
 ```
 
-`loadServiceClient` reads the host's keys from `/actor/server-key`, fetches the description with
+`loadServiceClient` reads the host's keys from `GET /actor/server-key`, computes each key's
+fingerprint (lower-case hex SHA-256 of its SubjectPublicKeyInfo) and uses only a key whose fingerprint
+is pinned; the fingerprint the host publishes beside it is not trusted. It then fetches the description with
 your actor token, checks the statement and calls `createServiceClient`. To fetch it yourself, call
 `verifyClientStatement({ header, body, hostKeys, pins, audience, service, language: 'json' })` with the
 bytes you received and pass the result to `createServiceClient(client, verified)`, or pass
@@ -143,11 +145,13 @@ client from a parsed object.
 - **What is checked.** The signature, by a pinned key; that the statement is for the origin your
   `ActorClient` calls, the service and `json`; the SHA-256 of the bytes received; that it was signed no
   more than five minutes ahead of your clock; and that it is not older than one already accepted for the
-  same host, service and list, unless it signs the same body. Any failure throws
+  same host, service, language and list, unless it signs the same body (an equal time is accepted).
+  A statement refused for any reason is never remembered. Any failure throws
   `ClientStatementRefusal` with a `reason`.
 - **Lists.** The statement names whose list the description is (an access level, or `all`). Pass
   `expectedList` to refuse any other. Without it, the list is reported in `serviceClientInfo(client)`,
-  and `listChange` names the old and new list when it differs from the last one accepted.
+  and `listChange` (`{from, to}`) names the old and new list when it differs from the last one
+  accepted. A change of list is never refused, and the new list's times start fresh.
 - **What is remembered.** The newest accepted time per host, service and list is kept in memory for the
   page (`pageStatementMemory`). A reload, or `pageStatementMemory.forget()`, starts again with nothing
   remembered, and then any validly signed statement is accepted. Pass your own `ClientStatementMemory`
@@ -161,8 +165,9 @@ client from a parsed object.
   operation may have run, and it is not tried again.
 - **Values.** `long`, `ulong`, `int128` and `uint128` are `bigint` (as arguments a safe integer or
   decimal digits also work), each checked against its type's range, so a `ulong` or `uint128` can't be
-  negative. `decimal` is text such as `"19.99"`, never a number. `bytes` is a `Uint8Array`. Enums are
-  their names, flags a list of names, and dates, guids, URIs and time spans are text.
+  negative. `decimal` is text such as `"19.50"`, never a number. `bytes` is a `Uint8Array`. Enums are
+  their names; a flags value is a list of its single-bit names in declaration order, `[]` for none.
+  Dates, guids, URIs and time spans are text.
 
 ## Checking a content signature
 

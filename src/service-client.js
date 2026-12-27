@@ -43,7 +43,7 @@ export function isUsableName(name) {
 }
 
 /**
- * A description the client will not build from. reason names why: format, kind, wire-format, service,
+ * A description the client will not build from. reason names why: format, kind, wire-format, name,
  * operation-identifier, identifier, audience, language or malformed.
  */
 export class ServiceDescriptionRefusal extends Error {
@@ -73,7 +73,9 @@ const PRIMITIVES = new Set([
   ...Object.keys(SMALL_INTEGERS), ...Object.keys(BIG_INTEGERS), ...TEXT, 'bool', 'char', 'float', 'double', 'decimal', 'bytes',
 ]);
 const INTEGER_TEXT = /^(0|-?[1-9][0-9]*)$/;
-const DECIMAL_TEXT = /^-?[0-9]+(\.[0-9]+)?$/;
+// As .NET's invariant ToString writes them: an optional '-', no '+', no leading zeros, no exponent; a decimal keeps its
+// scale ("12.50").
+const DECIMAL_TEXT = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?$/;
 
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Uint8Array);
 const own = (value, name) => Object.prototype.hasOwnProperty.call(value, name);
@@ -122,7 +124,7 @@ function readDescription(description, service) {
   if (description.wireFormat !== WIRE_FORMAT) {
     refuse('wire-format', `The description's wire format is ${JSON.stringify(description.wireFormat)}, not ${WIRE_FORMAT}.`);
   }
-  if (description.name !== service) refuse('service', `The description is for ${JSON.stringify(description.name)}, not ${service}.`);
+  if (description.name !== service) refuse('name', `The description is for ${JSON.stringify(description.name)}, not ${service}.`);
   checkName(description.name, 'service');
   if (!Array.isArray(description.types) || !Array.isArray(description.operations)) {
     refuse('malformed', 'The description has no types or no operations.');
@@ -250,7 +252,8 @@ function toWire(reference, value, types, where) {
       if (!Array.isArray(value) || value.some((item) => !names.includes(item)) || new Set(value).size !== value.length) {
         throw wrong(`a list of ${reference.type}'s names`);
       }
-      return [...value];
+      // A flags value is its single-bit names in declaration order; none set is [].
+      return names.filter((name) => value.includes(name));
     }
     case 'array':
       if (!Array.isArray(value)) throw wrong('an array');
@@ -330,8 +333,10 @@ function fromWire(reference, value, types, where) {
       return value;
     case 'flags': {
       const names = types.get(reference.type).values;
-      if (!Array.isArray(value) || value.some((item) => !names.includes(item))) throw wrong(`a list of ${reference.type}'s names`);
-      return [...value];
+      if (!Array.isArray(value) || value.some((item) => !names.includes(item)) || new Set(value).size !== value.length) {
+        throw wrong(`a list of ${reference.type}'s names`);
+      }
+      return names.filter((name) => value.includes(name));
     }
     case 'array':
       if (!Array.isArray(value)) throw wrong('an array');
@@ -378,8 +383,8 @@ function originOf(actor) {
  * The client has one async method per operation, named as the operation is, taking the parameters in order. Each call
  * goes through actor.invoke with Format: bam-wire/1, and a reply without Bam-Wire-Format: bam-wire/1 is refused.
  * 64-bit and wider integers are bigint both ways (a safe integer or decimal digits are accepted as arguments);
- * decimal is text; bytes are a Uint8Array; enums are their names and flags a list of names; dates, guids, URIs
- * and time spans are text.
+ * decimal is text; bytes are a Uint8Array; enums are their names, and flags a list of single-bit names, in
+ * declaration order, [] for none; dates, guids, URIs and time spans are text.
  */
 export async function createServiceClient(actor, verified) {
   const origin = originOf(actor);

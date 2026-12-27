@@ -7,7 +7,7 @@ import {
 import { Clock, assert, test } from './support/harness.js';
 import { StandInHost } from './support/standin.js';
 import {
-  AUDIENCE, HOST_PIN, NOW, SERVICE, bodyOf, descriptionVectors, hostKeys, signStatement, statementVectors,
+  AUDIENCE, HOST_PIN, NOW, SERVICE, bodyOf, descriptionVectors, hostKeys, sha256Hex, signStatement, statementVectors,
 } from './support/statements.js';
 
 const D = descriptionVectors;
@@ -52,17 +52,20 @@ async function refusalOf(promise) {
 
 test('description vectors: the file is the one these tests were written for', () => {
   assert.equal([D.format, D.wireFormat], ['bam-service-description/1', 'bam-wire/1']);
-  assert.equal(D.documents.map((document) => document.name), ['served', 'fromAssembly', 'previous']);
-  assert.equal(D.refused.length, 6);
+  assert.equal(D.documents.map((document) => document.name), ['served', 'fromAssembly', 'previous', 'servedSpaced']);
+  assert.equal(D.refused.length, 9);
 });
 
 for (const document of D.documents) {
   test(`description vectors: ${document.name} verifies and builds a client`, async () => {
     const body = b64Decode(document.bodyBase64);
-    assert.equal(JSON.parse(text(body)), document.description);
+    // servedSpaced is the served object written as other bytes; it carries no description of its own.
+    const expected = document.description ?? served().description;
+    assert.equal(JSON.parse(text(body)), expected);
+    assert.equal(await sha256Hex(body), document.sha256);
     const client = await createServiceClient(new StandInActor(), await verified(body));
-    assert.equal(Object.keys(client), document.description.operations.map((operation) => operation.name));
-    assert.equal(serviceClientInfo(client).description, document.description);
+    assert.equal(Object.keys(client), expected.operations.map((operation) => operation.name));
+    assert.equal(serviceClientInfo(client).description, expected);
     assert.equal(serviceClientInfo(client).list, 'Execute');
   });
 }
@@ -79,7 +82,10 @@ test('description vectors: the accepted statement vectors build a client from th
 
 test('description vectors: each refused description is refused for its reason, though its statement verifies', async () => {
   const client = D.refusedStatementClient;
-  for (const item of D.refused) {
+  // Only the documents a JavaScript client must refuse; another client's names may be fine here.
+  const forJs = D.refused.filter((item) => item.languages.includes('js'));
+  assert.equal(forJs.length, 9);
+  for (const item of forJs) {
     const body = b64Decode(item.bodyBase64);
     const options = {
       header: item.statement, body, hostKeys, pins: client.pinnedFingerprints, service: client.askedService,
@@ -141,7 +147,7 @@ test('description: a description for another service than the statement names is
   const body = describe((d) => {
     d.name = 'AdminService';
   });
-  assert.equal((await refusalOf(createServiceClient(new StandInActor(), await verified(body)))).reason, 'service');
+  assert.equal((await refusalOf(createServiceClient(new StandInActor(), await verified(body)))).reason, 'name');
 });
 
 test('description: reserved names are refused wherever a name is used', async () => {
@@ -155,8 +161,7 @@ test('description: reserved names are refused wherever a name is used', async ()
       type: (d) => {
         d.types[0].name = name;
         d.operations[4].parameters[0].type.type = name;
-        d.types[1].members[4].type.type = name;
-        d.types[1].members[5].type.type = name;
+        for (const member of d.types[1].members.filter((item) => item.type.type === 'Address')) member.type.type = name;
       },
       member: (d) => { d.types[0].members[0].name = name; },
     };
@@ -210,7 +215,7 @@ test('description: a list other than the one expected is refused; otherwise it i
   const read = await createServiceClient(new StandInActor(), await raw('Read', null));
   assert.equal([serviceClientInfo(read).list, serviceClientInfo(read).listChange], ['Read', null]);
   const execute = await createServiceClient(new StandInActor(), await raw('Execute', null));
-  assert.equal(serviceClientInfo(execute).listChange, { previous: 'Read', current: 'Execute' });
+  assert.equal(serviceClientInfo(execute).listChange, { from: 'Read', to: 'Execute' });
 });
 
 test('client: a method per operation, calling actor.invoke with the operation id, named arguments and bam-wire/1', async () => {
@@ -230,14 +235,15 @@ test('client: a method per operation, calling actor.invoke with the operation id
 });
 
 const ORDER = {
-  id: 'o-1', number: '9007199254740993', status: 'Shipped', flags: ['Gift', 'Express'],
+  id: 'o-1', number: '9007199254740993', ledgerKey: '340282366920938463463374607431768211455', status: 'Shipped', flags: ['Gift', 'Express'],
   shipTo: { line1: '1 Main St', line2: null, city: 'Contoso', postalCode: '98000' }, billTo: null,
   lines: [{ sku: 'A-1', quantity: 2, unitPrice: '19.99' }], placedAt: '2026-12-27T10:00:00.0000000+00:00', shippedAt: null,
   tags: { gift: 'yes' }, note: null,
 };
 
 test('client: results are read in bam-wire/1: 64-bit integers as bigint, decimal as text', async () => {
-  const reply = JSON.parse('{"id":"o-1","number":"9007199254740993","status":"Shipped","flags":["Gift","Express"],' +
+  const reply = JSON.parse('{"id":"o-1","number":"9007199254740993","ledgerKey":"340282366920938463463374607431768211455",' +
+    '"status":"Shipped","flags":["Express","Gift"],' +
     '"shipTo":{"line1":"1 Main St","line2":null,"city":"Contoso","postalCode":"98000"},"billTo":null,' +
     '"lines":[{"sku":"A-1","quantity":2,"unitPrice":"19.99"}],"placedAt":"2026-12-27T10:00:00.0000000+00:00","shippedAt":null,' +
     '"tags":{"__proto__":"kept as data","gift":"yes"},"note":null,"extra":"left out"}');
@@ -247,6 +253,8 @@ test('client: results are read in bam-wire/1: 64-bit integers as bigint, decimal
   assert.equal(actor.calls[0].parameters, { number: '9007199254740993' });
   assert.equal(order.number, 9007199254740993n);
   assert.equal(order.lines[0].unitPrice, '19.99');
+  assert.equal(order.ledgerKey, 2n ** 128n - 1n);
+  // Flags read in declaration order.
   assert.equal(order.flags, ['Gift', 'Express']);
   assert.equal('extra' in order, false);
   assert.equal(Object.getPrototypeOf(order.tags), Object.prototype);
@@ -262,6 +270,13 @@ test('client: a reply that does not match the description is an error that says 
     { ...ORDER, lines: [{ sku: 'A-1', quantity: 2, unitPrice: 19.99 }] },
     { ...ORDER, shipTo: null },
     { ...ORDER, number: '-1.5' },
+    { ...ORDER, number: '+1' },
+    { ...ORDER, number: '1e3' },
+    { ...ORDER, ledgerKey: '-1' },
+    { ...ORDER, ledgerKey: 1 },
+    { ...ORDER, flags: ['Gift', 'Gift'] },
+    { ...ORDER, flags: ['None'] },
+    { ...ORDER, status: 1 },
   ];
   for (const [index, reply] of cases.entries()) {
     const client = await createServiceClient(new StandInActor(() => reply), await verified(bodyOf('served')));
@@ -275,8 +290,12 @@ test('client: arguments are checked against the description before anything is s
   const client = await createServiceClient(actor, await verified(bodyOf('served')));
   const address = { line1: '1 Main St', line2: null, city: 'Contoso', postalCode: '98000' };
   const line = { sku: 'A-1', quantity: 2, unitPrice: '19.99' };
-  await client.PlaceOrder(address, [line], ['Gift'], undefined);
-  assert.equal(actor.calls[0].parameters, { shipTo: address, lines: [line], flags: ['Gift'], note: null });
+  await client.PlaceOrder(address, [line], ['Express', 'Gift'], undefined);
+  // A flags value goes as its single-bit names in declaration order.
+  assert.equal(actor.calls[0].parameters, { shipTo: address, lines: [line], flags: ['Gift', 'Express'], note: null });
+  await client.PlaceOrder(address, [line], [], null);
+  assert.equal(actor.calls[1].parameters.flags, []);
+  actor.calls.length = 1;
   const refused = [
     () => client.GetOrder(9007199254740993),
     () => client.GetOrder(2n ** 63n),
@@ -289,6 +308,11 @@ test('client: arguments are checked against the description before anything is s
     () => client.PlaceOrder(address, [{ ...line, unitPrice: 19.99 }], [], null),
     () => client.PlaceOrder(address, [line], ['Gift', 'Gift'], null),
     () => client.PlaceOrder(address, line, [], null),
+    () => client.PlaceOrder(address, [line], ['None'], null),
+    () => client.PlaceOrder(address, [line], 3, null),
+    () => client.ListOrders(1, 1),
+    () => client.GetOrder('+1'),
+    () => client.GetOrder('1e3'),
   ];
   for (const [index, call] of refused.entries()) assert.ok((await assert.rejects(call())) instanceof TypeError, `case ${index}`);
   assert.equal(actor.calls.length, 1);
@@ -334,7 +358,7 @@ test('client: every bam-wire/1 primitive, both ways', async () => {
   const refused = {
     byteValue: 256, sbyteValue: -129, ushortValue: -1, uintValue: 2 ** 32, ulongValue: -1n, uint128Value: -1n,
     longValue: 2n ** 63n, int128Value: 2n ** 127n, uint128Value2: 2n ** 128n, decimalValue: 1.5, charValue: 'ab',
-    floatValue: Infinity, boolValue: 1, bytesValue: [1], stringValue: 1, ulongValue2: '-0', longValue2: '01',
+    floatValue: Infinity, boolValue: 1, bytesValue: [1], stringValue: 1, ulongValue2: '-0', longValue2: '01', decimalValue2: '012.5', int128Value2: '+1',
   };
   for (const [member, bad] of Object.entries(refused)) {
     const name = member.replace(/2$/, '');
@@ -349,6 +373,8 @@ test('client: every bam-wire/1 primitive, both ways', async () => {
   }
   // A negative int128 is a value; a negative uint128 is not.
   await client.Mirror({ ...value, int128Value: -1n });
+  // A decimal keeps its scale.
+  assert.equal((await client.Mirror({ ...value, decimalValue: '12.50' })).decimalValue, '12.50');
 });
 
 test('client: an unknown primitive or an undescribed type is refused', async () => {

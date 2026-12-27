@@ -24,7 +24,8 @@ const verifyCase = (item, memory = new ClientStatementMemory(), overrides = {}) 
 test('statement vectors: the file is the one these tests were written for', () => {
   assert.equal(V.statementTag, 'BAM-CLIENT-STATEMENT-1');
   assert.equal(V.futureLimitSeconds, 300);
-  assert.equal([V.accepted.length, V.refused.length, V.sequences.length], [6, 18, 5]);
+  assert.equal([V.accepted.length, V.refused.length, V.sequences.length], [7, 19, 11]);
+  assert.equal(V.sequences.reduce((total, sequence) => total + sequence.steps.length, 0), 23);
 });
 
 for (const item of V.accepted) {
@@ -64,11 +65,17 @@ for (const sequence of V.sequences) {
   test(`statement vectors: sequence: ${sequence.name}`, async () => {
     const memory = new ClientStatementMemory();
     for (const [index, step] of sequence.steps.entries()) {
-      const client = { ...sequence.client, nowUnixSeconds: step.nowUnixSeconds, expectedList: step.expectedList };
+      const client = { ...sequence.client, nowUnixSeconds: step.nowUnixSeconds, expectedList: step.expectedList,
+        askedService: step.askedService, askedLanguage: step.askedLanguage };
+      // The header was signed with the step's key; the statement it carries is the one the step states.
+      assert.equal(new TextDecoder().decode(b64urlDecode(step.header.split('.')[0])), step.statement, `step ${index}`);
+      assert.ok(V.keys.some((key) => key.name === step.signingKey), `step ${index}`);
       const verifying = verifyClientStatement({ ...optionsFor(client, memory), header: step.header, body: bodyOf(step.body) });
       if (step.expect === 'accepted') {
         const result = await verifying;
         assert.equal(result.signedAt, lastLine(step.statement), `step ${index}`);
+        assert.equal(result.list, step.reportedList, `step ${index}`);
+        assert.equal(result.listChange, step.listChange, `step ${index}`);
       } else {
         assert.equal((await refusalOf(verifying)).reason, step.reason, `step ${index}`);
       }
@@ -77,16 +84,17 @@ for (const sequence of V.sequences) {
 }
 
 test('statement: a change of list is reported, naming both, and not refused', async () => {
-  const sequence = V.sequences.find((item) => item.name === 'times are remembered per list');
+  const sequence = V.sequences.find((item) => item.name === 'a change of list is accepted, reported, and remembered per list');
   const memory = new ClientStatementMemory();
   const results = [];
   for (const step of sequence.steps) {
-    const client = { ...sequence.client, nowUnixSeconds: step.nowUnixSeconds, expectedList: step.expectedList };
+    const client = { ...sequence.client, nowUnixSeconds: step.nowUnixSeconds, expectedList: step.expectedList,
+      askedService: step.askedService, askedLanguage: step.askedLanguage };
     results.push(await verifyClientStatement({ ...optionsFor(client, memory), header: step.header, body: bodyOf(step.body) }));
   }
   assert.equal(results[0].listChange, null);
   assert.equal(results[1].list, 'Read');
-  assert.equal(results[1].listChange, { previous: 'Execute', current: 'Read' });
+  assert.equal(results[1].listChange, { from: 'Execute', to: 'Read' });
   // Each list keeps its own time: Execute's is still the first statement's.
   assert.equal(memory.recall(AUDIENCE, SERVICE, 'json', 'Execute').signedAt, NOW);
   assert.equal(memory.recall(AUDIENCE, SERVICE, 'json', 'Read').signedAt, NOW - 10);
@@ -228,7 +236,8 @@ test('statement: the page memory is shared until forget() clears it', async () =
 
 test('statement: readHostKeys reads /actor/server-key and ignores the fingerprints it states', () => {
   const [current, next] = V.keys;
-  const spki = (key) => b64urlEncode(b64Decode(key.spkiNamedCurveBase64));
+  const spki = (key) => key.spkiBase64url;
+  assert.equal(b64urlDecode(current.spkiBase64url), b64Decode(current.spkiNamedCurveBase64));
   const keys = readHostKeys({ current: { publicKey: spki(current), fingerprint: '0'.repeat(64) }, next: { publicKey: spki(next) } });
   assert.equal(keys, [b64Decode(current.spkiNamedCurveBase64), b64Decode(next.spkiNamedCurveBase64)]);
   assert.throws(() => readHostKeys({}));
