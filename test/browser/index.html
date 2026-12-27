@@ -21,6 +21,8 @@
       await import('../account-key-passkeys.test.js');
       await import('../account-key-push.test.js');
       await import('../key-history.test.js');
+      await import('../client-statement.test.js');
+      await import('../service-client.test.js');
       await import('./browser.test.js');
       const results = await harness.run();
       report.textContent = results.map((result) => (result.passed ? 'ok      ' : 'FAILED  ') + result.name +

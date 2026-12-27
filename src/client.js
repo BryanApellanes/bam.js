@@ -14,15 +14,18 @@ const OWN_HEADERS = ['authorization', 'x-bam-body-signature', 'x-bam-body-signat
 /**
  * A request the host refused, or an answer the client could not read.
  *
- * status is the HTTP status; retryAfter is in seconds when the host gave one.
+ * status is the HTTP status; retryAfter is in seconds when the host gave one. mayHaveRun is true when the host
+ * answered 200, so the operation may have run although its answer could not be used; such a call is never tried
+ * again by the client.
  */
 export class BamError extends Error {
-  constructor(status, detail, retryAfter = null) {
+  constructor(status, detail, retryAfter = null, { mayHaveRun = false } = {}) {
     super(`${status}: ${detail}`);
     this.name = 'BamError';
     this.status = status;
     this.detail = detail;
     this.retryAfter = retryAfter;
+    this.mayHaveRun = mayHaveRun;
   }
 }
 
@@ -37,7 +40,7 @@ function field(document, name) {
 }
 
 /** The error for a refusal. Never throws: a refusal's body may be JSON, text, or nothing. */
-function refusal(response) {
+export function refusalOf(response) {
   const text = new TextDecoder('utf-8').decode(response.body).trim();
   let detail = text;
   let document = null;
@@ -80,6 +83,7 @@ function readJson(response, what) {
  * it, and defaults to origin. The version never changes because a host asks.
  */
 export class ActorClient {
+  #origin;
   #keyStore;
   #audience;
   #transport;
@@ -104,6 +108,7 @@ export class ActorClient {
     invokePath = '/invoke',
   } = {}) {
     this.handle = handle;
+    this.#origin = origin;
     this.#keyStore = keyStore;
     this.#audience = audience;
     this.#transport = transport ?? new FetchTransport(origin);
@@ -121,6 +126,11 @@ export class ActorClient {
       version: proofVersion,
       audience: proofVersion === 2 ? (proofAudience ?? origin) : undefined,
     });
+  }
+
+  /** The host this client calls, as it was given. */
+  get origin() {
+    return this.#origin;
   }
 
   /** When the current server token ends, in seconds, or 0 when there is none. */
@@ -141,7 +151,7 @@ export class ActorClient {
       PublicEccKeyPem: this.#keyStore.publicKeyPem(),
     }));
     const response = await this.#transport.send('POST', this.#paths.register, { 'Content-Type': JSON_TYPE }, body);
-    if (response.status !== 200) throw refusal(response);
+    if (response.status !== 200) throw refusalOf(response);
     const handle = field(readJson(response, 'the registration'), 'keySetHandle');
     return typeof handle === 'string' && handle ? handle : this.handle;
   }
@@ -172,7 +182,7 @@ export class ActorClient {
     const proof = await clientToken(this.#keyStore, this.handle, { audience: this.#audience, now: this.#clock() });
     const body = utf8(JSON.stringify({ ClientToken: proof }));
     const response = await this.#transport.send('POST', this.#paths.token, { 'Content-Type': JSON_TYPE }, body);
-    if (response.status !== 200) throw refusal(response);
+    if (response.status !== 200) throw refusalOf(response);
     const token = field(readJson(response, 'the token request'), 'token');
     if (typeof token !== 'string') throw new BamError(response.status, 'The host answered without a token.');
     // The token's own exp claim says when it ends. It is read here only to know when to renew.
@@ -226,11 +236,25 @@ export class ActorClient {
    * operation is "<type full name>+<method name>, <assembly name>", for example
    * "Sample.Greeter+Greet, Sample". Throws BamError for any answer but 200, and for a 200 whose body is
    * not JSON. An empty 200 body gives null.
+   *
+   * format names the value format to ask for, such as "bam-wire/1"; it goes in the envelope as Format. A 200
+   * that doesn't carry the same Bam-Wire-Format header is then a BamError with mayHaveRun set, because the
+   * host may have run the operation and answered in another format. It is not tried again. A refusal is a
+   * BamError with the host's status and reason, whatever its headers.
    */
-  async invoke(operation, parameters = {}) {
-    const body = utf8(JSON.stringify({ OperationIdentifier: operation, Arguments: parameters ?? {} }));
+  async invoke(operation, parameters = {}, { format } = {}) {
+    const envelope = { OperationIdentifier: operation, Arguments: parameters ?? {} };
+    if (format !== undefined) {
+      if (typeof format !== 'string' || !format) throw new TypeError('format is the name of a value format, such as bam-wire/1.');
+      envelope.Format = format;
+    }
+    const body = utf8(JSON.stringify(envelope));
     const response = await this.send('POST', this.#paths.invoke, { body, headers: { 'Content-Type': JSON_TYPE } });
-    if (response.status !== 200) throw refusal(response);
+    if (response.status !== 200) throw refusalOf(response);
+    if (format !== undefined && response.header('Bam-Wire-Format') !== format) {
+      throw new BamError(response.status, `The host answered without "Bam-Wire-Format: ${format}", so its answer can't be ` +
+        'read. The operation may have run; it was not tried again.', null, { mayHaveRun: true });
+    }
     const text = new TextDecoder('utf-8').decode(response.body).trim();
     return text ? readJson(response, 'the operation') : null;
   }

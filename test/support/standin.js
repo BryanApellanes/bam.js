@@ -70,6 +70,15 @@ export class StandInHost {
     this.requestLines = [];
     this.tokensIssued = 0;
     this.refuseNextWith = null;
+    // Extra endpoints a test adds: target -> async ({ method, target, headers, body, actor }) => ({ status, body,
+    // contentType?, headers? }). publicRoutes answer without a token; routes after the token and proof are judged.
+    this.publicRoutes = new Map();
+    this.routes = new Map();
+  }
+
+  async #route(handler, request) {
+    const reply = await handler(request);
+    return answer(reply.status, reply.body ?? NOTHING, reply.contentType === undefined ? JSON_TYPE : reply.contentType, reply.headers ?? {});
   }
 
   admit(handle) {
@@ -136,6 +145,7 @@ export class StandInHost {
       return actor === null ? failure : answer(200, await this.#issue(actor));
     }
 
+    if (this.publicRoutes.has(target)) return this.#route(this.publicRoutes.get(target), { method, target, headers, body, actor: null });
     const actor = await this.#bearerActor(headers.authorization ?? '');
     if (actor === null) return answer(401, 'Authentication failed.', 'text/plain');
     if (this.refuseNextWith !== null) {
@@ -148,7 +158,9 @@ export class StandInHost {
       Math.floor(this.clock()), this.nonces.get(actor), MAX_AGE_SECONDS,
       { acceptedVersions: this.acceptedProofVersions, audience: this.requestProofAudience });
     if (!accepted) return answer(401, { detail: 'Request proof failed.' }, 'application/problem+json');
-    if (target.split('?')[0] === '/invoke') {
+    const path = target.split('?')[0];
+    if (this.routes.has(path)) return this.#route(this.routes.get(path), { method, target, headers, body, actor });
+    if (path === '/invoke') {
       const envelope = JSON.parse(new TextDecoder().decode(body));
       if (envelope.OperationIdentifier !== 'Sample.Greeter+Greet, Sample') {
         return answer(461, { detail: 'The operation is not available.' }, 'application/problem+json');

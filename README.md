@@ -112,6 +112,58 @@ console.log(response.status, new TextDecoder().decode(response.body));
 - **Whole-number claims.** JavaScript reads `1.0` in JSON as the whole number 1, so bam.js accepts a
   token whose `iat` or `exp` is written that way. The C# host and bam.py do not. No host writes one.
 
+## Typed service clients
+
+A host that serves clients answers `GET /clients/{service}.json` with a `bam-service-description/1`
+description of the service and a `Bam-Client-Statement` header: a `BAM-CLIENT-STATEMENT-1` signed with
+the host key. bam.js checks the statement against the host key fingerprint your operator gave you, then
+builds a client from the description. No code from the host runs, so a page under
+`script-src 'self'` can do this.
+
+```js
+import { loadServiceClient, serviceClientInfo } from 'bam-protocol';
+
+const sample = await loadServiceClient(client, {    // client is your ActorClient
+  service: 'SampleService',
+  pins: ['1fd53a0e…'],                              // the host key fingerprint(s) your operator gave you
+});
+console.log(serviceClientInfo(sample).list);        // whose list this is, such as Execute
+const order = await sample.GetOrder(9007199254740993n);
+```
+
+`loadServiceClient` reads the host's keys from `/actor/server-key`, fetches the description with
+your actor token, checks the statement and calls `createServiceClient`. To fetch it yourself, call
+`verifyClientStatement({ header, body, hostKeys, pins, audience, service, language: 'json' })` with the
+bytes you received and pass the result to `createServiceClient(client, verified)`, or pass
+`{ body, header, hostKeys, pins, service }` and it checks them for you. There is no way to build a
+client from a parsed object.
+
+- **Pins.** Only keys whose fingerprint is in `pins` are trusted. Nothing is pinned on first use. During
+  a planned key change, pin both the current and the next fingerprint, as your operator says.
+- **What is checked.** The signature, by a pinned key; that the statement is for the origin your
+  `ActorClient` calls, the service and `json`; the SHA-256 of the bytes received; that it was signed no
+  more than five minutes ahead of your clock; and that it is not older than one already accepted for the
+  same host, service and list, unless it signs the same body. Any failure throws
+  `ClientStatementRefusal` with a `reason`.
+- **Lists.** The statement names whose list the description is (an access level, or `all`). Pass
+  `expectedList` to refuse any other. Without it, the list is reported in `serviceClientInfo(client)`,
+  and `listChange` names the old and new list when it differs from the last one accepted.
+- **What is remembered.** The newest accepted time per host, service and list is kept in memory for the
+  page (`pageStatementMemory`). A reload, or `pageStatementMemory.forget()`, starts again with nothing
+  remembered, and then any validly signed statement is accepted. Pass your own `ClientStatementMemory`
+  as `memory` to keep it apart.
+- **Descriptions refused.** Another format or wire format, `kind: "peer"` (peer clients aren't
+  supported yet), an operation id that names another service or method, and names JavaScript can't use
+  (`RESERVED_NAMES`, such as `then`, `constructor` and `__proto__`) throw `ServiceDescriptionRefusal`.
+- **Calls.** Each operation is an async method taking its parameters in order. It calls
+  `ActorClient.invoke` with `Format: "bam-wire/1"`. A refusal throws `BamError` with the host's status
+  and reason. A 200 without `Bam-Wire-Format: bam-wire/1` throws `BamError` with `mayHaveRun` set: the
+  operation may have run, and it is not tried again.
+- **Values.** `long`, `ulong`, `int128` and `uint128` are `bigint` (as arguments a safe integer or
+  decimal digits also work), each checked against its type's range, so a `ulong` or `uint128` can't be
+  negative. `decimal` is text such as `"19.99"`, never a number. `bytes` is a `Uint8Array`. Enums are
+  their names, flags a list of names, and dates, guids, URIs and time spans are text.
+
 ## Checking a content signature
 
 A SKIP content signature says which account signed a post, a photo or a video, and when
@@ -298,7 +350,8 @@ repair.
     npm ci && npm run test:browser   # the same tests in an installed Chrome or Edge
 
 The vectors in `test/vectors` are copied from bam.protocol by `tools/sync-vectors.mjs`;
-`test/vectors/SOURCE.md` names the commit. `tools/produce-vectors.mjs` writes signatures, tokens and
+`test/vectors/SOURCE.md` names the commit. Vectors not yet on bam.protocol's main branch are in
+`test/vectors/pending`, copied from a named commit by `tools/sync-pending-vectors.mjs`. `tools/produce-vectors.mjs` writes signatures, tokens and
 proofs made by bam.js for another implementation to verify.
 
 ## The earlier bam.js
