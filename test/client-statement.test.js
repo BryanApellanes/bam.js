@@ -24,8 +24,9 @@ const verifyCase = (item, memory = new ClientStatementMemory(), overrides = {}) 
 test('statement vectors: the file is the one these tests were written for', () => {
   assert.equal(V.statementTag, 'BAM-CLIENT-STATEMENT-1');
   assert.equal(V.futureLimitSeconds, 300);
-  assert.equal([V.accepted.length, V.refused.length, V.sequences.length], [7, 19, 11]);
-  assert.equal(V.sequences.reduce((total, sequence) => total + sequence.steps.length, 0), 23);
+  assert.equal([V.accepted.length, V.refused.length, V.sequences.length], [7, 19, 15]);
+  assert.equal(V.sequences.length, 15);
+  assert.equal(V.sequences.reduce((total, sequence) => total + sequence.steps.length, 0), 35);
 });
 
 for (const item of V.accepted) {
@@ -65,8 +66,8 @@ for (const sequence of V.sequences) {
   test(`statement vectors: sequence: ${sequence.name}`, async () => {
     const memory = new ClientStatementMemory();
     for (const [index, step] of sequence.steps.entries()) {
-      const client = { ...sequence.client, nowUnixSeconds: step.nowUnixSeconds, expectedList: step.expectedList,
-        askedService: step.askedService, askedLanguage: step.askedLanguage };
+      // Each step names what the client was configured with and asked for: audience, service, language, list and time.
+      const client = { ...sequence.client, ...step };
       // The header was signed with the step's key; the statement it carries is the one the step states.
       assert.equal(new TextDecoder().decode(b64urlDecode(step.header.split('.')[0])), step.statement, `step ${index}`);
       assert.ok(V.keys.some((key) => key.name === step.signingKey), `step ${index}`);
@@ -88,15 +89,16 @@ test('statement: a change of list is reported, naming both, and not refused', as
   const memory = new ClientStatementMemory();
   const results = [];
   for (const step of sequence.steps) {
-    const client = { ...sequence.client, nowUnixSeconds: step.nowUnixSeconds, expectedList: step.expectedList,
-      askedService: step.askedService, askedLanguage: step.askedLanguage };
+    const client = { ...sequence.client, ...step };
+    if (step.expect !== 'accepted') continue;
     results.push(await verifyClientStatement({ ...optionsFor(client, memory), header: step.header, body: bodyOf(step.body) }));
   }
   assert.equal(results[0].listChange, null);
   assert.equal(results[1].list, 'Read');
   assert.equal(results[1].listChange, { from: 'Execute', to: 'Read' });
-  // Each list keeps its own time: Execute's is still the first statement's.
-  assert.equal(memory.recall(AUDIENCE, SERVICE, 'json', 'Execute').signedAt, NOW);
+  assert.equal(results[2].listChange, { from: 'Read', to: 'Execute' });
+  // Each list keeps its own time.
+  assert.equal(memory.recall(AUDIENCE, SERVICE, 'json', 'Execute').signedAt, NOW + 10);
   assert.equal(memory.recall(AUDIENCE, SERVICE, 'json', 'Read').signedAt, NOW - 10);
 });
 
@@ -136,6 +138,19 @@ test('statement: the same-body exception compares only with the newest accepted 
   await verifyClientStatement({ ...options, body: b, header: await signStatement(b, { signedAt: NOW - 10 }) });
   // A was accepted once, but B is now the newest, so an old A statement is older.
   assert.equal((await refusalOf(verifyClientStatement({ ...options, body: a, header: oldA }))).reason, 'older');
+});
+
+test('statement: after an equal time with another body, the later body is the one remembered', async () => {
+  const memory = new ClientStatementMemory();
+  const options = roundTwoOptions(memory);
+  const served = bodyOf('served');
+  const previous = bodyOf('previous');
+  await verifyClientStatement({ ...options, body: served, header: await signStatement(served) });
+  await verifyClientStatement({ ...options, body: previous, header: await signStatement(previous) });
+  assert.equal(memory.recall(AUDIENCE, SERVICE, 'json', 'Execute'), { signedAt: NOW, bodyHash: await sha256Hex(previous) });
+  // So an older statement over the first body is no longer the same body.
+  const old = await signStatement(served, { signedAt: NOW - 10 });
+  assert.equal((await refusalOf(verifyClientStatement({ ...options, body: served, header: old }))).reason, 'older');
 });
 
 test('statement: a statement refused as older is refused again when resent', async () => {
