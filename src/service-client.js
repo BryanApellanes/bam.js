@@ -72,7 +72,7 @@ const TEXT = ['string', 'dateTime', 'dateTimeOffset', 'dateOnly', 'timeOnly', 'g
 const PRIMITIVES = new Set([
   ...Object.keys(SMALL_INTEGERS), ...Object.keys(BIG_INTEGERS), ...TEXT, 'bool', 'char', 'float', 'double', 'decimal', 'bytes',
 ]);
-const INTEGER_TEXT = /^-?(0|[1-9][0-9]*)$/;
+const INTEGER_TEXT = /^(0|-?[1-9][0-9]*)$/;
 const DECIMAL_TEXT = /^-?[0-9]+(\.[0-9]+)?$/;
 
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Uint8Array);

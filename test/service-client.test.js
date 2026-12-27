@@ -189,8 +189,10 @@ test('description: there is no path that builds from a parsed object', async () 
   const result = await verified(bodyOf('served'));
   await assert.rejects(createServiceClient(actor, served().description));
   await assert.rejects(createServiceClient(actor, JSON.parse(text(bodyOf('served')))));
-  // A copy of a verified result is not one, and has no header to check.
-  assert.equal((await refusalOf(createServiceClient(actor, { ...result, body: result.body, header: undefined }))).reason, 'missing-statement');
+  // A copy of a verified result is not one: it is checked again, and has no header or pins to check with.
+  await assert.rejects(createServiceClient(actor, { ...result, body: result.body, header: undefined }));
+  const copied = { ...result, body: result.body, header: undefined, hostKeys, pins: [HOST_PIN], clock: () => NOW };
+  assert.equal((await refusalOf(createServiceClient(actor, copied))).reason, 'missing-statement');
   await assert.rejects(createServiceClient(actor, bodyOf('served')));
   // A statement over a source file is not a description.
   const js = bodyOf('illustrative js source');
@@ -372,7 +374,7 @@ function sampleService(host, { wireHeader = 'bam-wire/1' } = {}) {
     const number = envelope.Arguments.number;
     switch (envelope.OperationIdentifier) {
       case ID('Echo'):
-        return { status: 200, body: `${envelope.Arguments.message}, from ${actor}`, headers };
+        return { status: 200, body: JSON.stringify(`${envelope.Arguments.message}, from ${actor}`), headers };
       case ID('GetOrder'):
         // A JSON number for a 64-bit member is refused, naming it.
         if (typeof number !== 'string') return { status: 400, body: { detail: 'number: a 64-bit integer is text in bam-wire/1.' } };
