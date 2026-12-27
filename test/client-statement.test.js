@@ -5,7 +5,7 @@ import {
 } from '../src/index.js';
 import { assert, test } from './support/harness.js';
 import {
-  AUDIENCE, HOST_PIN, NOW, SERVICE, bodyOf, hostKeys, optionsFor, pinOf, signStatement, statementVectors,
+  AUDIENCE, HOST_PIN, NOW, SERVICE, bodyOf, hostKeys, optionsFor, pinOf, sha256Hex, signStatement, statementVectors,
 } from './support/statements.js';
 
 const V = statementVectors;
@@ -121,6 +121,61 @@ test('statement: accepting an older statement with the same body never moves the
   const refusal = await refusalOf(verifyClientStatement({ ...options, body: previous, header: await signStatement(previous, { signedAt: NOW - 50 }) }));
   assert.equal(refusal.reason, 'older');
   assert.ok(refusal.message.includes(String(NOW - 50)) && refusal.message.includes(String(NOW)), 'the message names both times');
+});
+
+const roundTwoOptions = (memory) => ({ hostKeys, pins: [HOST_PIN], audience: AUDIENCE, service: SERVICE, language: 'json',
+  clock: () => NOW, memory });
+
+test('statement: the same-body exception compares only with the newest accepted body', async () => {
+  const memory = new ClientStatementMemory();
+  const options = roundTwoOptions(memory);
+  const a = bodyOf('previous');
+  const b = bodyOf('served');
+  const oldA = await signStatement(a, { signedAt: NOW - 20 });
+  await verifyClientStatement({ ...options, body: a, header: oldA });
+  await verifyClientStatement({ ...options, body: b, header: await signStatement(b, { signedAt: NOW - 10 }) });
+  // A was accepted once, but B is now the newest, so an old A statement is older.
+  assert.equal((await refusalOf(verifyClientStatement({ ...options, body: a, header: oldA }))).reason, 'older');
+});
+
+test('statement: a statement refused as older is refused again when resent', async () => {
+  const memory = new ClientStatementMemory();
+  const options = roundTwoOptions(memory);
+  const served = bodyOf('served');
+  const previous = bodyOf('previous');
+  await verifyClientStatement({ ...options, body: served, header: await signStatement(served) });
+  const old = await signStatement(previous, { signedAt: NOW - 10 });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.equal((await refusalOf(verifyClientStatement({ ...options, body: previous, header: old }))).reason, 'older', `attempt ${attempt}`);
+  }
+  assert.equal(memory.recall(AUDIENCE, SERVICE, 'json', 'Execute'), { signedAt: NOW, bodyHash: await sha256Hex(served) });
+});
+
+test('statement: returning to an earlier list uses the time kept for that list', async () => {
+  const memory = new ClientStatementMemory();
+  const options = roundTwoOptions(memory);
+  const served = bodyOf('served');
+  const previous = bodyOf('previous');
+  await verifyClientStatement({ ...options, body: served, header: await signStatement(served, { list: 'Execute', signedAt: NOW }) });
+  const read = await verifyClientStatement({ ...options, body: previous,
+    header: await signStatement(previous, { list: 'Read', signedAt: NOW - 100 }) });
+  assert.equal(read.listChange, { from: 'Execute', to: 'Read' });
+  // Back to Execute with an Execute statement older than the one accepted for Execute, and another body.
+  const back = signStatement(previous, { list: 'Execute', signedAt: NOW - 50 });
+  assert.equal((await refusalOf(verifyClientStatement({ ...options, body: previous, header: await back }))).reason, 'older');
+  // Read's own time is untouched by Execute's.
+  assert.equal(memory.recall(AUDIENCE, SERVICE, 'json', 'Read').signedAt, NOW - 100);
+});
+
+test('statement: a body-hash refusal is not remembered, and servedSpaced is then accepted on its own bytes', async () => {
+  const memory = new ClientStatementMemory();
+  const options = roundTwoOptions(memory);
+  const served = bodyOf('served');
+  const spaced = bodyOf('servedSpaced');
+  const wrong = await signStatement(served, { signedAt: NOW + 60, bodyHash: await sha256Hex(spaced) });
+  assert.equal((await refusalOf(verifyClientStatement({ ...options, body: served, header: wrong }))).reason, 'body-hash');
+  assert.equal(memory.recall(AUDIENCE, SERVICE, 'json', 'Execute'), null);
+  await verifyClientStatement({ ...options, body: spaced, header: await signStatement(spaced, { signedAt: NOW }) });
 });
 
 test('statement: several copies of one host started at different times do not lock the client out', async () => {
