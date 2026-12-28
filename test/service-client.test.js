@@ -322,6 +322,55 @@ test('client: arguments are checked against the description before anything is s
   assert.equal(actor.calls.slice(1).map((call) => call.parameters.number), ['-9223372036854775808', '-9223372036854775808', '42']);
 });
 
+test('client: a Map, a Date or a class instance for an object or a map argument is refused before anything is sent', async () => {
+  const actor = new StandInActor((operation) => (operation === ID('PlaceOrder') ? ORDER : null));
+  const description = describe((d) => {
+    d.operations.push({ name: 'Tag', operationIdentifier: ID('Tag'), access: 'Write', proof: 'required',
+      parameters: [{ name: 'tags', type: { kind: 'map', nullable: false, value: { kind: 'primitive', type: 'string', nullable: false } } }],
+      returns: null });
+  });
+  const client = await createServiceClient(actor, await verified(description));
+  class Fabrikam {
+    constructor() {
+      this.line1 = '1 Main St';
+      this.line2 = null;
+      this.city = 'Fabrikam';
+      this.postalCode = '98000';
+    }
+  }
+  const line = { sku: 'A-1', quantity: 2, unitPrice: '19.99' };
+  const refused = [
+    () => client.Tag(new Map([['a', '1']])),
+    () => client.Tag(new Date()),
+    () => client.Tag(new Fabrikam()),
+    () => client.Tag(new Set(['a'])),
+    () => client.PlaceOrder(new Map([['city', 'Contoso']]), [line], [], null),
+    () => client.PlaceOrder(new Date(), [line], [], null),
+    () => client.PlaceOrder(new Fabrikam(), [line], [], null),
+  ];
+  for (const [index, call] of refused.entries()) {
+    const error = await assert.rejects(call());
+    assert.ok(error instanceof TypeError && /plain object/.test(error.message), `case ${index}: ${error}`);
+  }
+  assert.equal(actor.calls.length, 0);
+  // A plain object, or one with no prototype, is sent.
+  await client.Tag({ a: '1' });
+  await client.Tag(Object.assign(Object.create(null), { b: '2' }));
+  await client.PlaceOrder({ ...new Fabrikam() }, [line], [], null);
+  assert.equal(actor.calls.map((call) => call.parameters.tags ?? call.parameters.shipTo.city), [{ a: '1' }, { b: '2' }, 'Fabrikam']);
+});
+
+test('client: integer text longer than any described integer needs is refused before it becomes a BigInt', async () => {
+  const actor = new StandInActor(() => ORDER);
+  const client = await createServiceClient(actor, await verified(bodyOf('served')));
+  assert.ok((await assert.rejects(client.GetOrder('1'.repeat(41)))) instanceof TypeError);
+  assert.ok((await assert.rejects(client.GetOrder('9'.repeat(100000)))) instanceof TypeError);
+  assert.equal(actor.calls.length, 0);
+  const replying = await createServiceClient(new StandInActor(() => ({ ...ORDER, number: '1'.repeat(41) })), await verified(bodyOf('served')));
+  const error = await assert.rejects(replying.GetOrder(1n));
+  assert.ok(error instanceof BamError && error.mayHaveRun, String(error));
+});
+
 // Every primitive the vectors name, in one operation, to pin each one's JavaScript form.
 const ALL = ['string', 'bool', 'char', 'byte', 'sbyte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong', 'int128', 'uint128', 'float',
   'double', 'decimal', 'dateTime', 'dateTimeOffset', 'dateOnly', 'timeOnly', 'guid', 'uri', 'timeSpan', 'bytes'];
@@ -457,6 +506,21 @@ test('live: a 200 without Bam-Wire-Format: bam-wire/1 may have run, and is not t
     assert.equal([error.status, error.mayHaveRun], [200, true], String(wireHeader));
     assert.ok(error.detail.includes('may have run'), error.detail);
     assert.equal(host.envelopes.length, 1, 'sent once');
+  }
+});
+
+test('live: a 200 in bam-wire/1 that can\'t be read as JSON may have run, and is not tried again', async () => {
+  for (const body of [utf8('{"trunc'), new Uint8Array([0x22, 0xff, 0xfe, 0x22]), utf8('not json')]) {
+    const transport = { sent: 0, async send() {
+      this.sent += 1;
+      return new Response(200, { 'content-type': 'application/json', 'bam-wire-format': 'bam-wire/1' }, body);
+    } };
+    const actor = new ActorClient(AUDIENCE, 'ada', await MemoryActorKeyStore.create(), { serverTokens: false, audience: AUDIENCE, transport });
+    const error = await assert.rejects(actor.invoke(ID('PlaceOrder'), {}, { format: 'bam-wire/1' }));
+    assert.ok(error instanceof BamError, String(error));
+    assert.equal([error.status, error.mayHaveRun], [200, true], text(body));
+    assert.ok(error.detail.includes('may have run'), error.detail);
+    assert.equal(transport.sent, 1, 'sent once');
   }
 });
 

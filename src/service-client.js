@@ -78,6 +78,17 @@ const INTEGER_TEXT = /^(0|-?[1-9][0-9]*)$/;
 const DECIMAL_TEXT = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?$/;
 
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Uint8Array);
+// An argument for an object or a map is a plain object. A Map, a Date or a class instance would otherwise go as its
+// own enumerable properties, usually {}, with no error.
+const isPlainObject = (value) => {
+  if (value === null || typeof value !== 'object') return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+// The longest decimal text any described integer can need: int128's minimum, with its sign, is 40 characters.
+// Longer text is refused before it is turned into a BigInt, which costs time in its length.
+const MAX_INTEGER_TEXT = 40;
+const isIntegerText = (value) => typeof value === 'string' && value.length <= MAX_INTEGER_TEXT && INTEGER_TEXT.test(value);
 const own = (value, name) => Object.prototype.hasOwnProperty.call(value, name);
 // Defines rather than assigns, so a key such as __proto__ from data is an ordinary property.
 const put = (target, name, value) => Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true });
@@ -207,7 +218,7 @@ function toWire(reference, value, types, where) {
         let number;
         if (typeof value === 'bigint') number = value;
         else if (typeof value === 'number' && Number.isSafeInteger(value)) number = BigInt(value);
-        else if (typeof value === 'string' && INTEGER_TEXT.test(value)) number = BigInt(value);
+        else if (isIntegerText(value)) number = BigInt(value);
         else throw wrong(`a ${name}: a bigint, a safe integer or decimal digits`);
         const [low, high] = BIG_INTEGERS[name];
         if (number < low || number > high) throw wrong(`out of range for a ${name}`);
@@ -259,13 +270,13 @@ function toWire(reference, value, types, where) {
       if (!Array.isArray(value)) throw wrong('an array');
       return value.map((item, index) => toWire(reference.element, item, types, `${where}[${index}]`));
     case 'map': {
-      if (!isRecord(value)) throw wrong('an object');
+      if (!isPlainObject(value)) throw wrong('a plain object (not a Map or a class instance)');
       const out = {};
       for (const [name, item] of Object.entries(value)) put(out, name, toWire(reference.value, item, types, `${where}[${JSON.stringify(name)}]`));
       return out;
     }
     default: {
-      if (!isRecord(value)) throw wrong(`a ${reference.type}`);
+      if (!isPlainObject(value)) throw wrong(`a ${reference.type}: a plain object (not a Map or a class instance)`);
       const members = types.get(reference.type).members;
       const known = new Set(members.map((member) => member.name));
       const unknown = Object.keys(value).find((name) => !known.has(name));
@@ -291,7 +302,7 @@ function fromWire(reference, value, types, where) {
       const name = reference.type;
       if (name in BIG_INTEGERS) {
         // bam-wire/1 writes these as text; a JSON number here has already been rounded by JSON.parse.
-        if (typeof value !== 'string' || !INTEGER_TEXT.test(value)) throw wrong(`a ${name} written as decimal text`);
+        if (!isIntegerText(value)) throw wrong(`a ${name} written as decimal text`);
         const number = BigInt(value);
         const [low, high] = BIG_INTEGERS[name];
         if (number < low || number > high) throw wrong(`in range for a ${name}`);
@@ -342,13 +353,13 @@ function fromWire(reference, value, types, where) {
       if (!Array.isArray(value)) throw wrong('an array');
       return value.map((item, index) => fromWire(reference.element, item, types, `${where}[${index}]`));
     case 'map': {
-      if (!isRecord(value)) throw wrong('an object');
+      if (!isPlainObject(value)) throw wrong('a plain object (not a Map or a class instance)');
       const out = {};
       for (const [name, item] of Object.entries(value)) put(out, name, fromWire(reference.value, item, types, `${where}[${JSON.stringify(name)}]`));
       return out;
     }
     default: {
-      if (!isRecord(value)) throw wrong(`a ${reference.type}`);
+      if (!isPlainObject(value)) throw wrong(`a ${reference.type}: a plain object (not a Map or a class instance)`);
       const out = {};
       // Members the description doesn't name are left out.
       for (const member of types.get(reference.type).members) {

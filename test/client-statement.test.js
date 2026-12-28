@@ -280,7 +280,7 @@ test('statement: the signature is checked before the statement is read', async (
 
 test('statement: a VerifiedClientStatement cannot be made or copied by hand', async () => {
   const result = await verifyCase(V.accepted[0]);
-  assert.throws(() => new VerifiedClientStatement(Symbol('not stored'), {}, new Uint8Array(0)));
+  assert.throws(() => new VerifiedClientStatement(Symbol('mint'), {}, new Uint8Array(0)));
   assert.equal(isVerifiedClientStatement({ ...result, body: result.body }), false);
   assert.equal(isVerifiedClientStatement(Object.create(VerifiedClientStatement.prototype)), false);
   assert.ok(Object.isFrozen(result));
@@ -312,4 +312,19 @@ test('statement: readHostKeys reads /actor/server-key and ignores the fingerprin
   assert.equal(keys, [b64Decode(current.spkiNamedCurveBase64), b64Decode(next.spkiNamedCurveBase64)]);
   assert.throws(() => readHostKeys({}));
   assert.throws(() => readHostKeys({ current: { publicKey: 'AAAA' } }));
+  // A next key that can't be read is skipped, as pinnedKeys skips it; the current key still has to be readable.
+  assert.equal(readHostKeys({ current: { publicKey: spki(current) }, next: { publicKey: 'AAAA' } }), [b64Decode(current.spkiNamedCurveBase64)]);
+  assert.equal(readHostKeys({ current: { publicKey: spki(current) }, next: {} }), [b64Decode(current.spkiNamedCurveBase64)]);
+  assert.throws(() => readHostKeys({ current: { publicKey: 'AAAA' }, next: { publicKey: spki(next) } }));
+});
+
+test('statement: a clock that gives no finite time is refused rather than turning check 5 off', async () => {
+  const item = V.accepted[0];
+  for (const time of [undefined, NaN, Infinity, '1790000000', null]) {
+    const memory = new ClientStatementMemory();
+    const error = await assert.rejects(verifyClientStatement({ ...optionsFor(item.client, memory), clock: () => time, header: item.header,
+      body: bodyOf(item.body) }));
+    assert.ok(error instanceof TypeError, `${String(time)}: ${error}`);
+    assert.equal(memory.recall(item.client.configuredAudience, item.client.askedService, item.client.askedLanguage, item.reportedList), null, 'nothing remembered');
+  }
 });

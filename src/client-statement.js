@@ -27,7 +27,8 @@ const LINES = 8;
 const FINGERPRINT = /^[0-9a-f]{64}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const SIGNED_AT = /^(0|[1-9][0-9]*)$/;
-const NOT_STORED = Symbol('not stored');
+// The token only verifyClientStatement holds, so only it can mint a VerifiedClientStatement.
+const MINT = Symbol('mint');
 
 /**
  * A statement the client refuses. reason names the check that refused it:
@@ -95,7 +96,7 @@ export class VerifiedClientStatement {
   #body;
 
   constructor(token, fields, body) {
-    if (token !== NOT_STORED) throw new TypeError('A VerifiedClientStatement comes from verifyClientStatement only.');
+    if (token !== MINT) throw new TypeError('A VerifiedClientStatement comes from verifyClientStatement only.');
     Object.assign(this, fields);
     this.#body = body;
     Object.freeze(this);
@@ -123,8 +124,17 @@ export function readHostKeys(document) {
   for (const name of ['current', 'next']) {
     const entry = document?.[name];
     if (entry === undefined || entry === null) continue;
-    if (typeof entry.publicKey !== 'string') throw new Error(`The host's ${name} key has no publicKey.`);
-    keys.push(canonicalSpki(b64urlDecode(entry.publicKey)));
+    let spki;
+    try {
+      if (typeof entry.publicKey !== 'string') throw new Error(`The host's ${name} key has no publicKey.`);
+      spki = canonicalSpki(b64urlDecode(entry.publicKey));
+    } catch (error) {
+      // The next key is only offered ahead of a rotation; one that can't be read doesn't stop the current key being
+      // used, just as pinnedKeys skips a key it can't read. The current key must be readable.
+      if (name === 'next') continue;
+      throw error;
+    }
+    keys.push(spki);
   }
   if (keys.length === 0) throw new Error('The host published no key.');
   return keys;
@@ -155,7 +165,9 @@ function received(body) {
     // A string has already been decoded, and its bytes may not be the ones the host signed.
     throw new TypeError('The body is the bytes received (a Uint8Array or an ArrayBuffer), not text.');
   }
-  return bodyBytes(body).slice();
+  // A copy into a plain Uint8Array: a Node Buffer's slice() is a view of the caller's memory, not a copy, and the
+  // caller could change the bytes after they were checked.
+  return new Uint8Array(bodyBytes(body));
 }
 
 /**
@@ -269,6 +281,8 @@ export async function verifyClientStatement({
 
   // Check 5.
   const now = clock();
+  // A clock that gives no time would turn this check off, since every comparison with NaN is false.
+  if (typeof now !== 'number' || !Number.isFinite(now)) throw new TypeError('clock() returned no finite time in seconds.');
   if (signedAt > now + FUTURE_LIMIT_SECONDS) {
     throw new ClientStatementRefusal('future',
       `The statement was signed at ${signedAt}, more than ${FUTURE_LIMIT_SECONDS} seconds ahead of this clock (${Math.floor(now)}).`);
@@ -284,7 +298,7 @@ export async function verifyClientStatement({
 
   const previous = memory.lastList(configured, service, language);
   memory.remember(configured, service, language, list, signedAt, bodyHash);
-  return new VerifiedClientStatement(NOT_STORED, {
+  return new VerifiedClientStatement(MINT, {
     audience: configured,
     service,
     language,

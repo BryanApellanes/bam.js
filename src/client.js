@@ -61,12 +61,16 @@ export function refusalOf(response) {
   return new BamError(response.status, detail || 'The host gave no reason.', seconds);
 }
 
-/** The JSON in a 200 answer, or BamError when it is not JSON. */
-function readJson(response, what) {
+/**
+ * The JSON in a 200 answer, or BamError when it is not JSON. mayHaveRun is for an answer to an operation, which the
+ * host may have run although its answer, such as one cut short, can't be read.
+ */
+function readJson(response, what, { mayHaveRun = false } = {}) {
   try {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(response.body));
   } catch {
-    throw new BamError(response.status, `The host's answer to ${what} was not JSON.`);
+    const ran = mayHaveRun ? ' The operation may have run; it was not tried again.' : '';
+    throw new BamError(response.status, `The host's answer to ${what} was not JSON.${ran}`, null, { mayHaveRun });
   }
 }
 
@@ -256,6 +260,6 @@ export class ActorClient {
         'read. The operation may have run; it was not tried again.', null, { mayHaveRun: true });
     }
     const text = new TextDecoder('utf-8').decode(response.body).trim();
-    return text ? readJson(response, 'the operation') : null;
+    return text ? readJson(response, 'the operation', { mayHaveRun: true }) : null;
   }
 }

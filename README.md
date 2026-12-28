@@ -161,13 +161,15 @@ client from a parsed object.
   (`RESERVED_NAMES`, such as `then`, `constructor` and `__proto__`) throw `ServiceDescriptionRefusal`.
 - **Calls.** Each operation is an async method taking its parameters in order. It calls
   `ActorClient.invoke` with `Format: "bam-wire/1"`. A refusal throws `BamError` with the host's status
-  and reason. A 200 without `Bam-Wire-Format: bam-wire/1` throws `BamError` with `mayHaveRun` set: the
-  operation may have run, and it is not tried again.
+  and reason. A 200 without `Bam-Wire-Format: bam-wire/1`, or one whose body can't be read (such as one
+  cut short), throws `BamError` with `mayHaveRun` set: the operation may have run, and it is not tried
+  again.
 - **Values.** `long`, `ulong`, `int128` and `uint128` are `bigint` (as arguments a safe integer or
   decimal digits also work), each checked against its type's range, so a `ulong` or `uint128` can't be
   negative. `decimal` is text such as `"19.50"`, never a number. `bytes` is a `Uint8Array`. Enums are
   their names; a flags value is a list of its single-bit names in declaration order, `[]` for none.
-  Dates, guids, URIs and time spans are text.
+  Dates, guids, URIs and time spans are text. An object or a map argument is a plain object; a `Map`, a
+  `Date` or a class instance is refused with a `TypeError` before anything is sent.
 
 ## Checking a content signature
 
