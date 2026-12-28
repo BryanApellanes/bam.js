@@ -410,7 +410,8 @@ test('parts: the timeout covers the body, even when fetch ignores its signal', a
   } });
   const started = Date.now();
   const error = await assert.rejects(transport.send('GET', '/a', {}, new Uint8Array(0)));
-  assert.equal(error.name, 'TimeoutError');
+  // The status arrived, so the timeout is reported with it.
+  assert.equal([error.name, error.status, error.cause?.name], ['IncompleteAnswerError', 200, 'TimeoutError']);
   assert.ok(Date.now() - started < 400);
   assert.equal(signal.aborted, true);
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -452,7 +453,9 @@ test('flow: a token request that times out does not stop the next one', async ()
     return tokenRequests === 1 ? endless(record) : new globalThis.Response(JSON.stringify({ token }), { status: 200 });
   } });
   const client = new ActorClient(ORIGIN, 'ada', keys, { transport, clock: () => 1790000000 });
-  assert.equal((await assert.rejects(client.send('GET', '/things'))).name, 'TimeoutError');
+  const stalled = await assert.rejects(client.send('GET', '/things'));
+  // The token answer's status arrived and its body stalled.
+  assert.equal([stalled.name, stalled.cause?.name], ['IncompleteAnswerError', 'TimeoutError']);
   assert.equal((await client.send('GET', '/things')).status, 200);
   assert.equal(tokenRequests, 2);
 });

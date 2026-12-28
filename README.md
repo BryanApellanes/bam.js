@@ -106,11 +106,76 @@ console.log(response.status, new TextDecoder().decode(response.body));
   than that, on purpose.
 - **Errors.** `register`, `token` and `invoke` throw `BamError` (`status`, `detail`, `retryAfter`)
   for a refusal and for an answer they cannot read. `send` returns the host's answer whatever its
-  status, and throws `BamError` only when a token cannot be had. A network failure or a timeout is
-  whatever `fetch` throws.
+  status, and throws `BamError` only when a token cannot be had. A network failure or a timeout before
+  any status arrives is whatever `fetch` throws (or a `TimeoutError`), and an `invoke` may have run then
+  too. Once a status has arrived, a body that is cut off or stalls is an `IncompleteAnswerError` from the
+  transport; `invoke` turns it into `BamError` with that status and the original error as `cause`.
+- **`mayHaveRun`.** `invoke` sets it on a `BamError` when the host answered 200 and the answer couldn't be
+  used. A `mayHaveRun` that is false or missing is not a promise that the operation didn't run: a proxy's
+  502 or 504, a dropped connection or a timeout can all follow an operation that ran.
 - **Clocks.** A request is refused when your clock is more than five minutes from the host's.
 - **Whole-number claims.** JavaScript reads `1.0` in JSON as the whole number 1, so bam.js accepts a
   token whose `iat` or `exp` is written that way. The C# host and bam.py do not. No host writes one.
+
+## Typed service clients
+
+A host that serves clients answers `GET /clients/{service}.json` with a `bam-service-description/1`
+description of the service and a `Bam-Client-Statement` header: a `BAM-CLIENT-STATEMENT-1` signed with
+the host key. bam.js checks the statement against the host key fingerprint your operator gave you, then
+builds a client from the description. No code from the host runs, so a page under
+`script-src 'self'` can do this.
+
+```js
+import { loadServiceClient, serviceClientInfo } from 'bam-protocol';
+
+const sample = await loadServiceClient(client, {    // client is your ActorClient
+  service: 'SampleService',
+  pins: ['1fd53a0e…'],                              // the host key fingerprint(s) your operator gave you
+});
+console.log(serviceClientInfo(sample).list);        // whose list this is, such as Execute
+const order = await sample.GetOrder(9007199254740993n);
+```
+
+`loadServiceClient` reads the host's keys from `GET /actor/server-key`, computes each key's
+fingerprint (lower-case hex SHA-256 of its SubjectPublicKeyInfo) and uses only a key whose fingerprint
+is pinned; the fingerprint the host publishes beside it is not trusted. It then fetches the description with
+your actor token, checks the statement and calls `createServiceClient`. To fetch it yourself, call
+`verifyClientStatement({ header, body, hostKeys, pins, audience, service, language: 'json' })` with the
+bytes you received and pass the result to `createServiceClient(client, verified)`, or pass
+`{ body, header, hostKeys, pins, service }` and it checks them for you. There is no way to build a
+client from a parsed object.
+
+- **Pins.** Only keys whose fingerprint is in `pins` are trusted. Nothing is pinned on first use. During
+  a planned key change, pin both the current and the next fingerprint, as your operator says.
+- **What is checked.** The signature, by a pinned key; that the statement is for the origin your
+  `ActorClient` calls, the service and `json`; the SHA-256 of the bytes received; that it was signed no
+  more than five minutes ahead of your clock; and that it is not older than one already accepted for the
+  same host, service, language and list, unless it signs the same body (an equal time is accepted).
+  A statement refused for any reason is never remembered. Any failure throws
+  `ClientStatementRefusal` with a `reason`.
+- **Lists.** The statement names whose list the description is (an access level, or `all`). Pass
+  `expectedList` to refuse any other. Without it, the list is reported in `serviceClientInfo(client)`,
+  and `listChange` (`{from, to}`) names the old and new list when it differs from the last one
+  accepted. A change of list is never refused, and the new list's times start fresh.
+- **What is remembered.** The newest accepted time per host, service and list is kept in memory for the
+  page (`pageStatementMemory`). A reload, or `pageStatementMemory.forget()`, starts again with nothing
+  remembered, and then any validly signed statement is accepted. Pass your own `ClientStatementMemory`
+  as `memory` to keep it apart.
+- **Descriptions refused.** Another format or wire format, `kind: "peer"` (peer clients aren't
+  supported yet), an operation id that names another service or method, and names JavaScript can't use
+  (`RESERVED_NAMES`, such as `then`, `constructor` and `__proto__`) throw `ServiceDescriptionRefusal`.
+- **Calls.** Each operation is an async method taking its parameters in order. It calls
+  `ActorClient.invoke` with `Format: "bam-wire/1"`. A refusal throws `BamError` with the host's status
+  and reason. A 200 without `Bam-Wire-Format: bam-wire/1`, one whose body isn't JSON, one whose body is
+  cut off or stalls, or an empty one where a result is described, throws `BamError` with `mayHaveRun`
+  set: the operation may have run, and it is not tried again. A failure before any status arrives is
+  whatever `fetch` throws, and the operation may have run then too.
+- **Values.** `long`, `ulong`, `int128` and `uint128` are `bigint` (as arguments a safe integer or
+  decimal digits also work), each checked against its type's range, so a `ulong` or `uint128` can't be
+  negative. `decimal` is text such as `"19.50"`, never a number. `bytes` is a `Uint8Array`. Enums are
+  their names; a flags value is a list of its single-bit names in declaration order, `[]` for none.
+  Dates, guids, URIs and time spans are text. An object or a map argument is a plain object; a `Map`, a
+  `Date` or a class instance is refused with a `TypeError` before anything is sent.
 
 ## Checking a content signature
 

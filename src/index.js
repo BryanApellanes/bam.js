@@ -6,7 +6,7 @@ export { ActorClient, BamError } from './client.js';
 export { MemoryActorKeyStore, canonicalSpki, fingerprintOf, publicKeyPem, verify } from './keys.js';
 export { ProofSigner, SIGNATURE_HEADER, ALGORITHM_HEADER, TIMESTAMP_HEADER, NONCE_HEADER, ALGORITHM, PROOF_VERSION_HEADER } from './proof.js';
 export { clientToken, decodeToken, encodeToken, verifyToken } from './token.js';
-export { FetchTransport, Response } from './transport.js';
+export { FetchTransport, IncompleteAnswerError, Response } from './transport.js';
 export {
   KNOWN_VERSIONS, VERSION, VERSION_2, bodyDigest, canonicalOrigin, compose, isOriginForm, isWellFormedNonce, splitTarget,
   tryCanonicalOrigin,
@@ -34,3 +34,11 @@ export {
   MAXIMUM_DOCUMENT_DEPTH, RepositoryLevel, decodeKeyHistory, encodeKeyHistory, keyHistoryAgrees, projectKeyHistory,
 } from './key-history.js';
 export { KeyHistoryReader, KeyHistoryReaderOptions, LookupRefusal, MAXIMUM_FETCH_TIMEOUT, MAXIMUM_REPLAY_INTERVAL } from './key-history-reader.js';
+export {
+  CLIENT_STATEMENT_HEADER, CLIENT_STATEMENT_TAG, ClientStatementMemory, ClientStatementRefusal, FUTURE_LIMIT_SECONDS,
+  VerifiedClientStatement, isVerifiedClientStatement, pageStatementMemory, readHostKeys, verifyClientStatement,
+} from './client-statement.js';
+export {
+  DESCRIPTION_FORMAT, RESERVED_NAMES, ServiceDescriptionRefusal, WIRE_FORMAT, WIRE_FORMAT_HEADER, createServiceClient,
+  isUsableName, loadServiceClient, serviceClientInfo,
+} from './service-client.js';
