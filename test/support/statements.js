@@ -4,9 +4,8 @@ import {
 } from '../../src/index.js';
 import { jwkOf, readVector } from './harness.js';
 
-// The statement and description vectors are not on bam.protocol's main branch yet; see test/vectors/pending/SOURCE.md.
-export const statementVectors = await readVector('pending/client-statement.json');
-export const descriptionVectors = await readVector('pending/service-description.json');
+export const statementVectors = await readVector('client-statement.json');
+export const descriptionVectors = await readVector('service-description.json');
 
 export const AUDIENCE = 'https://api.example.test';
 export const SERVICE = 'SampleService';

@@ -355,8 +355,7 @@ repair.
     npm ci && npm run test:browser   # the same tests in an installed Chrome or Edge
 
 The vectors in `test/vectors` are copied from bam.protocol by `tools/sync-vectors.mjs`;
-`test/vectors/SOURCE.md` names the commit. Vectors not yet on bam.protocol's main branch are in
-`test/vectors/pending`, copied from a named commit by `tools/sync-pending-vectors.mjs`. `tools/produce-vectors.mjs` writes signatures, tokens and
+`test/vectors/SOURCE.md` names the commit. `tools/produce-vectors.mjs` writes signatures, tokens and
 proofs made by bam.js for another implementation to verify.
 
 ## The earlier bam.js
