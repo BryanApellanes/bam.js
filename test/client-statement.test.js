@@ -25,8 +25,8 @@ test('statement vectors: the file is the one these tests were written for', () =
   assert.equal(V.statementTag, 'BAM-CLIENT-STATEMENT-1');
   assert.equal(V.futureLimitSeconds, 300);
   assert.equal([V.accepted.length, V.refused.length, V.sequences.length], [7, 19, 22]);
-  assert.equal(V.sequences.length, 15);
-  assert.equal(V.sequences.reduce((total, sequence) => total + sequence.steps.length, 0), 35);
+  assert.equal(V.sequences.length, 22);
+  assert.equal(V.sequences.reduce((total, sequence) => total + sequence.steps.length, 0), 55);
 });
 
 for (const item of V.accepted) {
