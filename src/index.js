@@ -6,7 +6,7 @@ export { ActorClient, BamError } from './client.js';
 export { MemoryActorKeyStore, canonicalSpki, fingerprintOf, publicKeyPem, verify } from './keys.js';
 export { ProofSigner, SIGNATURE_HEADER, ALGORITHM_HEADER, TIMESTAMP_HEADER, NONCE_HEADER, ALGORITHM, PROOF_VERSION_HEADER } from './proof.js';
 export { clientToken, decodeToken, encodeToken, verifyToken } from './token.js';
-export { FetchTransport, Response } from './transport.js';
+export { FetchTransport, IncompleteAnswerError, Response } from './transport.js';
 export {
   KNOWN_VERSIONS, VERSION, VERSION_2, bodyDigest, canonicalOrigin, compose, isOriginForm, isWellFormedNonce, splitTarget,
   tryCanonicalOrigin,

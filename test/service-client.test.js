@@ -222,7 +222,7 @@ test('client: a method per operation, calling actor.invoke with the operation id
   const actor = new StandInActor((operation, parameters) => (operation === ID('Echo') ? parameters.message : null));
   const client = await createServiceClient(actor, await verified(bodyOf('served')));
   assert.equal(await client.Echo('hi'), 'hi');
-  assert.equal(actor.calls, [{ operation: ID('Echo'), parameters: { message: 'hi' }, options: { format: 'bam-wire/1' } }]);
+  assert.equal(actor.calls, [{ operation: ID('Echo'), parameters: { message: 'hi' }, options: { format: 'bam-wire/1', requireBody: true } }]);
   assert.equal(await client.MarkShipped(5n), undefined);
   assert.equal(actor.calls[1].parameters, { number: '5' });
   assert.ok(Object.isFrozen(client));
@@ -358,6 +358,14 @@ test('client: a Map, a Date or a class instance for an object or a map argument 
   await client.Tag(Object.assign(Object.create(null), { b: '2' }));
   await client.PlaceOrder({ ...new Fabrikam() }, [line], [], null);
   assert.equal(actor.calls.map((call) => call.parameters.tags ?? call.parameters.shipTo.city), [{ a: '1' }, { b: '2' }, 'Fabrikam']);
+});
+
+test('client: a hole in an array argument is checked as a missing item, not sent as null', async () => {
+  const actor = new StandInActor(() => ORDER);
+  const client = await createServiceClient(actor, await verified(bodyOf('served')));
+  const address = { line1: '1 Main St', line2: null, city: 'Contoso', postalCode: '98000' };
+  assert.ok((await assert.rejects(client.PlaceOrder(address, new Array(2), [], null))) instanceof TypeError);
+  assert.equal(actor.calls.length, 0);
 });
 
 test('client: integer text longer than any described integer needs is refused before it becomes a BigInt', async () => {
@@ -522,6 +530,26 @@ test('live: a 200 in bam-wire/1 that can\'t be read as JSON may have run, and is
     assert.ok(error.detail.includes('may have run'), error.detail);
     assert.equal(transport.sent, 1, 'sent once');
   }
+});
+
+test('live: an empty 200 in bam-wire/1 is unreadable where a result is described, and nothing where none is', async () => {
+  const transport = { sent: 0, async send() {
+    this.sent += 1;
+    return new Response(200, { 'content-type': 'application/json', 'bam-wire-format': 'bam-wire/1' }, new Uint8Array(0));
+  } };
+  const actor = new ActorClient(AUDIENCE, 'ada', await MemoryActorKeyStore.create(), { serverTokens: false, audience: AUDIENCE, transport });
+  const client = await createServiceClient(actor, await verified(bodyOf('served')));
+  // GetOrder's result is nullable, so an emptied reply must not read as "no order".
+  for (const call of [() => client.GetOrder(1n), () => client.Echo('hello')]) {
+    const error = await assert.rejects(call());
+    assert.ok(error instanceof BamError, String(error));
+    assert.equal([error.status, error.mayHaveRun], [200, true]);
+  }
+  assert.equal(transport.sent, 2, 'each sent once');
+  // MarkShipped describes no result, so an empty answer is its answer.
+  assert.equal(await client.MarkShipped(1n), undefined);
+  // invoke itself still reads an empty 200 as null unless asked otherwise.
+  assert.equal(await actor.invoke(ID('Echo'), {}, { format: 'bam-wire/1' }), null);
 });
 
 test('live: invoke without a format is unchanged', async () => {

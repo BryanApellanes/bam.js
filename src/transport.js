@@ -14,6 +14,18 @@ export class Response {
   }
 }
 
+/**
+ * The host's status arrived but its body did not: the connection closed partway through, or the time ran out while
+ * the body was being read. status is the status that arrived; cause is what fetch or the timer gave.
+ */
+export class IncompleteAnswerError extends Error {
+  constructor(status, cause) {
+    super(`The host answered ${status}, but its answer ended before it was complete: ${cause?.message ?? String(cause)}`, { cause });
+    this.name = 'IncompleteAnswerError';
+    this.status = status;
+  }
+}
+
 function isLoopback(hostname) {
   const host = hostname.toLowerCase();
   return host === 'localhost' || host === '[::1]' || /^127(\.\d{1,3}){3}$/.test(host);
@@ -33,6 +45,9 @@ function isLoopback(hostname) {
  *
  * timeoutMs covers the whole exchange, from sending the request to the last byte of the answer. The
  * transport keeps that time itself and does not rely on fetch to end a read that has stalled.
+ *
+ * A failure before any status arrives is whatever fetch throws, or a TimeoutError. Once a status has arrived, a body
+ * that is cut off or stalls is an IncompleteAnswerError carrying that status, with the original error as its cause.
  */
 export class FetchTransport {
   #origin;
@@ -89,13 +104,14 @@ export class FetchTransport {
     const controller = new AbortController();
     let reader = null;
     let late = null;
+    let status = null;
     let timer;
     const deadline = new Promise((resolve, reject) => {
       timer = setTimeout(() => {
         const error = new Error(`The host did not finish answering within ${this.#timeoutMs} ms.`);
         error.name = 'TimeoutError';
         late = error;
-        reject(error);
+        reject(status === null ? error : new IncompleteAnswerError(status, error));
         // Ending the request is asked for both ways. Neither is waited on: the caller already has its
         // answer, and a read that ignores the signal must not hold it up.
         controller.abort(error);
@@ -112,18 +128,25 @@ export class FetchTransport {
         cache: 'no-store',
         signal: controller.signal,
       });
+      status = reply.status;
       const received = {};
       reply.headers.forEach((value, name) => {
         received[name.toLowerCase()] = value;
       });
-      return new Response(reply.status, received, await this.#read(reply, (opened) => {
-        reader = opened;
-        // An answer that starts after the deadline is not read at all.
-        if (late !== null) {
-          Promise.resolve().then(() => opened.cancel(late)).catch(() => {});
-          throw late;
-        }
-      }));
+      let body;
+      try {
+        body = await this.#read(reply, (opened) => {
+          reader = opened;
+          // An answer that starts after the deadline is not read at all.
+          if (late !== null) {
+            Promise.resolve().then(() => opened.cancel(late)).catch(() => {});
+            throw late;
+          }
+        });
+      } catch (error) {
+        throw new IncompleteAnswerError(reply.status, error);
+      }
+      return new Response(reply.status, received, body);
     })();
     try {
       return await Promise.race([exchange, deadline]);

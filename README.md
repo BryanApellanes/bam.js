@@ -106,8 +106,13 @@ console.log(response.status, new TextDecoder().decode(response.body));
   than that, on purpose.
 - **Errors.** `register`, `token` and `invoke` throw `BamError` (`status`, `detail`, `retryAfter`)
   for a refusal and for an answer they cannot read. `send` returns the host's answer whatever its
-  status, and throws `BamError` only when a token cannot be had. A network failure or a timeout is
-  whatever `fetch` throws.
+  status, and throws `BamError` only when a token cannot be had. A network failure or a timeout before
+  any status arrives is whatever `fetch` throws (or a `TimeoutError`), and an `invoke` may have run then
+  too. Once a status has arrived, a body that is cut off or stalls is an `IncompleteAnswerError` from the
+  transport; `invoke` turns it into `BamError` with that status and the original error as `cause`.
+- **`mayHaveRun`.** `invoke` sets it on a `BamError` when the host answered 200 and the answer couldn't be
+  used. A `mayHaveRun` that is false or missing is not a promise that the operation didn't run: a proxy's
+  502 or 504, a dropped connection or a timeout can all follow an operation that ran.
 - **Clocks.** A request is refused when your clock is more than five minutes from the host's.
 - **Whole-number claims.** JavaScript reads `1.0` in JSON as the whole number 1, so bam.js accepts a
   token whose `iat` or `exp` is written that way. The C# host and bam.py do not. No host writes one.
@@ -161,9 +166,10 @@ client from a parsed object.
   (`RESERVED_NAMES`, such as `then`, `constructor` and `__proto__`) throw `ServiceDescriptionRefusal`.
 - **Calls.** Each operation is an async method taking its parameters in order. It calls
   `ActorClient.invoke` with `Format: "bam-wire/1"`. A refusal throws `BamError` with the host's status
-  and reason. A 200 without `Bam-Wire-Format: bam-wire/1`, or one whose body can't be read (such as one
-  cut short), throws `BamError` with `mayHaveRun` set: the operation may have run, and it is not tried
-  again.
+  and reason. A 200 without `Bam-Wire-Format: bam-wire/1`, one whose body isn't JSON, one whose body is
+  cut off or stalls, or an empty one where a result is described, throws `BamError` with `mayHaveRun`
+  set: the operation may have run, and it is not tried again. A failure before any status arrives is
+  whatever `fetch` throws, and the operation may have run then too.
 - **Values.** `long`, `ulong`, `int128` and `uint128` are `bigint` (as arguments a safe integer or
   decimal digits also work), each checked against its type's range, so a `ulong` or `uint128` can't be
   negative. `decimal` is text such as `"19.50"`, never a number. `bytes` is a `Uint8Array`. Enums are

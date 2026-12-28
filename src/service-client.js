@@ -268,7 +268,8 @@ function toWire(reference, value, types, where) {
     }
     case 'array':
       if (!Array.isArray(value)) throw wrong('an array');
-      return value.map((item, index) => toWire(reference.element, item, types, `${where}[${index}]`));
+      // Array.from visits holes too, so new Array(2) is checked as two missing items rather than sent as [null, null].
+      return Array.from(value, (item, index) => toWire(reference.element, item, types, `${where}[${index}]`));
     case 'map': {
       if (!isPlainObject(value)) throw wrong('a plain object (not a Map or a class instance)');
       const out = {};
@@ -434,7 +435,7 @@ export async function createServiceClient(actor, verified) {
       parameters.forEach((parameter, index) => {
         put(wire, parameter.name, toWire(parameter.type, values[index], types, `${name}(${parameter.name})`));
       });
-      const result = await actor.invoke(operationIdentifier, wire, { format: WIRE_FORMAT });
+      const result = await actor.invoke(operationIdentifier, wire, { format: WIRE_FORMAT, requireBody: returns !== null });
       if (returns === null) return undefined;
       try {
         return fromWire(returns, result, types, `${name}'s result`);

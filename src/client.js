@@ -2,7 +2,7 @@
 import { bodyBytes, utf8 } from './encoding.js';
 import { ProofSigner } from './proof.js';
 import { clientToken, decodeToken } from './token.js';
-import { FetchTransport } from './transport.js';
+import { FetchTransport, IncompleteAnswerError } from './transport.js';
 
 const JSON_TYPE = 'application/json';
 // Renew this long before the server token expires, so a request in flight is not caught by the expiry.
@@ -15,12 +15,16 @@ const OWN_HEADERS = ['authorization', 'x-bam-body-signature', 'x-bam-body-signat
  * A request the host refused, or an answer the client could not read.
  *
  * status is the HTTP status; retryAfter is in seconds when the host gave one. mayHaveRun is true when the host
- * answered 200, so the operation may have run although its answer could not be used; such a call is never tried
- * again by the client.
+ * answered 200, so the operation may have run although its answer could not be used, including a body that was
+ * cut off or stalled (cause is then the original error); such a call is never tried again by the client.
+ *
+ * mayHaveRun false, or an error that isn't a BamError, is not a promise that the operation didn't run. A failure
+ * before any status arrives (a network error or a timeout) is whatever fetch throws, and the operation may have run
+ * then too. A 502 or 504 from a proxy is a BamError with mayHaveRun false, although the host may have run it.
  */
 export class BamError extends Error {
-  constructor(status, detail, retryAfter = null, { mayHaveRun = false } = {}) {
-    super(`${status}: ${detail}`);
+  constructor(status, detail, retryAfter = null, { mayHaveRun = false, cause } = {}) {
+    super(`${status}: ${detail}`, cause === undefined ? undefined : { cause });
     this.name = 'BamError';
     this.status = status;
     this.detail = detail;
@@ -245,21 +249,38 @@ export class ActorClient {
    * that doesn't carry the same Bam-Wire-Format header is then a BamError with mayHaveRun set, because the
    * host may have run the operation and answered in another format. It is not tried again. A refusal is a
    * BamError with the host's status and reason, whatever its headers.
+   *
+   * With requireBody, for an operation whose result is described, an empty 200 is a BamError with mayHaveRun set
+   * rather than null, so an emptied reply can't pass for a real null. A body that is cut off or stalls after the
+   * status arrived is a BamError with that status, the original error as its cause, and mayHaveRun set after a 200.
    */
-  async invoke(operation, parameters = {}, { format } = {}) {
+  async invoke(operation, parameters = {}, { format, requireBody = false } = {}) {
     const envelope = { OperationIdentifier: operation, Arguments: parameters ?? {} };
     if (format !== undefined) {
       if (typeof format !== 'string' || !format) throw new TypeError('format is the name of a value format, such as bam-wire/1.');
       envelope.Format = format;
     }
     const body = utf8(JSON.stringify(envelope));
-    const response = await this.send('POST', this.#paths.invoke, { body, headers: { 'Content-Type': JSON_TYPE } });
+    let response;
+    try {
+      response = await this.send('POST', this.#paths.invoke, { body, headers: { 'Content-Type': JSON_TYPE } });
+    } catch (error) {
+      if (!(error instanceof IncompleteAnswerError)) throw error;
+      // The status arrived and the body didn't. After a 200 the operation may have run.
+      const ran = error.status === 200;
+      throw new BamError(error.status, 'The host\'s answer was cut off or stalled before it ended.' +
+        (ran ? ' The operation may have run; it was not tried again.' : ''), null, { mayHaveRun: ran, cause: error });
+    }
     if (response.status !== 200) throw refusalOf(response);
     if (format !== undefined && response.header('Bam-Wire-Format') !== format) {
       throw new BamError(response.status, `The host answered without "Bam-Wire-Format: ${format}", so its answer can't be ` +
         'read. The operation may have run; it was not tried again.', null, { mayHaveRun: true });
     }
     const text = new TextDecoder('utf-8').decode(response.body).trim();
+    if (!text && requireBody) {
+      throw new BamError(response.status, 'The host\'s answer was empty where a result was expected. The operation may ' +
+        'have run; it was not tried again.', null, { mayHaveRun: true });
+    }
     return text ? readJson(response, 'the operation', { mayHaveRun: true }) : null;
   }
 }
