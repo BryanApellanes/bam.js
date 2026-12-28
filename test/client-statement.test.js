@@ -24,7 +24,7 @@ const verifyCase = (item, memory = new ClientStatementMemory(), overrides = {}) 
 test('statement vectors: the file is the one these tests were written for', () => {
   assert.equal(V.statementTag, 'BAM-CLIENT-STATEMENT-1');
   assert.equal(V.futureLimitSeconds, 300);
-  assert.equal([V.accepted.length, V.refused.length, V.sequences.length], [7, 19, 15]);
+  assert.equal([V.accepted.length, V.refused.length, V.sequences.length], [7, 19, 22]);
   assert.equal(V.sequences.length, 15);
   assert.equal(V.sequences.reduce((total, sequence) => total + sequence.steps.length, 0), 35);
 });
